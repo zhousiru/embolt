@@ -80,6 +80,7 @@ func (n *Node) init() {
 			TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{}, // HTTP/1.1 only
 			DisableCompression:    true,
 			ReadBufferSize:        256 << 10,
+			MaxIdleConnsPerHost:   8, // a striped file's connections, kept alive between stretches
 			IdleConnTimeout:       90 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ResponseHeaderTimeout: 15 * time.Second,
@@ -91,7 +92,8 @@ func (n *Node) init() {
 func (n *Node) Control() http.RoundTripper { n.init(); return n.control }
 
 // Media is the transport for video: HTTP/1.1, no compression, big reads.
-// Each stream gets its own connection, so one stall never blocks another.
+// Each stream gets its own connection, so one stall never blocks another;
+// one that read its range to the end is reused by the next.
 func (n *Node) Media() http.RoundTripper { n.init(); return n.media }
 
 func (n *Node) close() {

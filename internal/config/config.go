@@ -27,6 +27,7 @@ type Config struct {
 	DNS       DNS                 `yaml:"dns"`
 
 	Control Control `yaml:"control"`
+	Media   Media   `yaml:"media"`
 	Probes  Probes  `yaml:"probes"`
 	Pins    Pins    `yaml:"pins"`
 	Cache   Cache   `yaml:"cache"`
@@ -104,6 +105,19 @@ type Control struct {
 	ReadAhead time.Duration `yaml:"read_ahead"` // media buffered ahead of the player
 }
 
+// Media tunes how a file is read from upstream and kept.
+type Media struct {
+	// Connections is the most upstream connections one file reads through at
+	// once, all through the session's media node. A file starts on one and
+	// adds more only while that one falls short of its bitrate; 1 never
+	// stripes.
+	Connections int `yaml:"connections"`
+	// CacheMB is the disk cache of media bytes under data_dir/media, which
+	// keeps what was played and read ahead for seeks and later playback; 0
+	// keeps media in memory only.
+	CacheMB int64 `yaml:"cache_mb"`
+}
+
 // Probes tune exploration, the only speed test: a session reads a stretch
 // of its file through another node, beside its media node, and drops it.
 type Probes struct {
@@ -135,7 +149,8 @@ func Default() *Config {
 	return &Config{
 		Listen:   ":8096",
 		Upstream: Upstream{Redirect: "follow"},
-		Control:  Control{ReadAhead: 60 * time.Second},
+		Control:  Control{ReadAhead: 120 * time.Second},
+		Media:    Media{Connections: 2, CacheMB: 2048},
 		Probes:   Probes{Budget: 0.05},
 		Cache:    Cache{SizeMB: 2048},
 		Web:      Web{Listen: ":9090"},
@@ -187,6 +202,8 @@ func (c *Config) validate() error {
 		c.Providers[name] = p
 	}
 	check(c.Control.ReadAhead > 0, "control.read_ahead: want a positive duration")
+	check(c.Media.Connections >= 1 && c.Media.Connections <= 8, "media.connections: want 1..8, got %d", c.Media.Connections)
+	check(c.Media.CacheMB >= 0, "media.cache_mb: want 0 or more")
 	check(c.Probes.Budget >= 0 && c.Probes.Budget < 1, "probes.budget: want [0, 1)")
 	check((c.TLS.Listen == "") == (c.TLS.Cert == "") && (c.TLS.Cert == "") == (c.TLS.Key == ""),
 		"tls: set listen, cert and key together")

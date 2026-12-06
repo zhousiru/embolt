@@ -18,7 +18,7 @@ proxy-providers:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Control.ReadAhead != time.Minute || c.Listen != ":8096" {
+	if c.Control.ReadAhead != 2*time.Minute || c.Media.Connections != 2 || c.Media.CacheMB != 2048 || c.Listen != ":8096" {
 		t.Errorf("defaults not applied: %+v", c.Control)
 	}
 	p := c.Providers["data"]

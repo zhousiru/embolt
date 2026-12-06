@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,7 +25,6 @@ import (
 
 const (
 	chunkSize   = 64 << 10
-	maxWindow   = 256 << 20        // most read-ahead of one file's main read
 	stallAfter  = 4 * time.Second  // no bytes this long: fail over at once
 	answerAfter = 2 * stallAfter   // no answer this long: the same
 	pauseLimit  = 30 * time.Second // read-ahead full this long: close the upstream
@@ -43,12 +43,12 @@ var (
 	})
 	exploreBytes = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "embolt_explore_bytes_total",
-		Help: "Bytes read by speed tests through explored nodes; none of it is played.",
+		Help: "Bytes read by speed tests through explored nodes; kept as read-ahead when the file is unchanged.",
 	})
 	chunks = sync.Pool{New: func() any { return new([chunkSize]byte) }}
 )
 
-// switchTo is the cause given when the controller moves a feed, and why:
+// switchTo is the cause given when the controller moves a worker, and why:
 // "risk" or "faster".
 type switchTo struct {
 	n   *nodes.Node
@@ -57,21 +57,28 @@ type switchTo struct {
 
 func (sw switchTo) Error() string { return sw.why }
 
-// feed fills one span from upstream. It opens the span's range on the
-// session's media node, and when the node fails, resumes at the span's end
-// on another node, so the players reading the span see one unbroken stream.
-type feed struct {
+// worker fetches a file's stretches from upstream into the store, one job
+// at a time, on the session's media node. When the node fails, it resumes
+// at its next byte on another node, so the players reading the store see
+// one unbroken stream.
+type worker struct {
 	s    *Server
-	sp   *span
+	f    *file
 	play *control.Stream // the file's
-	req  *http.Request   // outbound template: target URL and the first player's headers
+	req  *http.Request   // outbound template: target URL and a served player's headers
 
-	ctx    context.Context // ends when the span goes
+	ctx    context.Context // ends when the file closes
 	cancel context.CancelFunc
 
-	// Owned by the feed's goroutine once it runs.
+	// The job, guarded by ra.mu: the head it serves, its next byte, and the
+	// end of its stretch, exclusive. gen is the content version it writes.
+	h        *head
+	off, end int64
+	gen      int
+
+	// Owned by the worker's goroutine once it runs.
 	node      *nodes.Node
-	off, end  int64 // next byte to fetch; last byte wanted, -1 if unknown
+	last      int64 // last byte the live attempt asked for
 	total     int64 // full size from Content-Range, -1 if unknown
 	validator string
 	meter     meter
@@ -80,114 +87,155 @@ type feed struct {
 	live *attempt // the latest upstream attempt
 }
 
-// openSpan creates sp's feed and opens its range upstream. On an answer the
-// span can serve, the feed runs and openSpan returns nil, nil. Any other
-// answer is returned for the caller to relay; the span takes no more
-// requests, and its feed ends when the caller detaches.
-func (s *Server) openSpan(sp *span, req *http.Request, key string, mbps float64) (*http.Response, error) {
-	ra := s.ra
-	ra.mu.Lock()
-	if err := sp.f.acquire(s, key, mbps); err != nil {
-		sp.retire()
-		ra.mu.Unlock()
-		return nil, err
-	}
+// newWorker claims j for a new worker of f. Requires ra.mu.
+func (f *file) newWorker(j job) *worker {
 	ctx, cancel := context.WithCancel(context.Background())
-	fd := &feed{s: s, sp: sp, play: sp.f.play, req: req.WithContext(ctx), ctx: ctx, cancel: cancel, end: -1, total: -1}
-	sp.feed = fd
-	ra.mu.Unlock()
-
-	resp, err := fd.start(fmt.Sprintf("bytes=%d-", sp.from))
-	ra.mu.Lock()
-	defer ra.mu.Unlock()
-	switch {
-	case err != nil:
-		sp.retire()
-		return nil, err
-	case !fd.serves(resp, sp.from):
-		sp.dead = true // not retire: that would end the answer's body
-		sp.notify()
-		return resp, nil
-	case sp.dead: // its file changed while it opened
-		resp.Body.Close()
-		return nil, errChanged
-	}
-	header := resp.Header.Clone()
-	stripHopByHop(header)
-	header.Del("Content-Length")
-	header.Del("Content-Range")
-	sp.answered(header, fd.total, fd.end, fd.validator)
-	go fd.run(resp)
-	return nil, nil
+	w := &worker{s: f.s, f: f, play: f.play, req: f.req, ctx: ctx, cancel: cancel,
+		h: j.h, off: j.from, end: j.end, gen: f.c.gen, last: -1, total: -1}
+	f.workers[w] = struct{}{}
+	upstreamConns.Inc()
+	return w
 }
 
-// serves reports whether resp can fill a span from first: a 206 from that
+// leave ends the worker's claim. Requires ra.mu.
+func (w *worker) leave() {
+	if _, ok := w.f.workers[w]; !ok {
+		return
+	}
+	delete(w.f.workers, w)
+	w.cancel()
+	upstreamConns.Dec()
+	w.f.c.notify()
+}
+
+// serves reports whether resp can fill the store from first: a 206 from that
 // byte, or a 200 of the whole file, of a known size.
-func (fd *feed) serves(resp *http.Response, first int64) bool {
+func (w *worker) serves(resp *http.Response, first int64) bool {
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
-		fd.parseRange(resp)
-		return fd.off == first && fd.total >= 0
+		off := w.parseRange(resp)
+		return off == first && w.total >= 0
 	case http.StatusOK:
-		fd.parseRange(resp)
-		return first == 0 && fd.total >= 0
+		w.parseRange(resp)
+		return first == 0 && w.total >= 0
 	}
 	return false
 }
 
-// redirect ends the feed's live attempt with cause, for resume to act on. A
-// feed that is paused or already resuming follows the session by itself.
-func (fd *feed) redirect(cause error) {
-	fd.mu.Lock()
-	defer fd.mu.Unlock()
-	if a := fd.live; a != nil {
+// redirect ends the worker's live attempt with cause, for reopen to act on.
+// A worker that is paused or already reopening follows the session by itself.
+func (w *worker) redirect(cause error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if a := w.live; a != nil {
 		a.cancel(cause)
 	}
 }
 
-// run fills the span until the file ends, the span goes, or no node can
-// continue.
-func (fd *feed) run(resp *http.Response) {
-	fd.fill(fd.ctx, resp)
-	ra := fd.s.ra
-	ra.mu.Lock()
-	defer ra.mu.Unlock()
-	fd.sp.done = true
-	if fd.sp.dropped {
-		return
-	}
-	fd.sp.notify()
+func (w *worker) setLive(a *attempt) {
+	w.mu.Lock()
+	w.live = a
+	w.mu.Unlock()
 }
 
-// start opens the span's range on the session's media node, failing over if
+// run fills the worker's job, then takes the next, until no stretch needs
+// it, the file closes, or no node can continue. resp, if not nil, is its
+// first job's answer.
+func (w *worker) run(resp *http.Response) {
+	ra := w.s.ra
+	defer func() {
+		ra.mu.Lock()
+		w.leave()
+		ra.mu.Unlock()
+	}()
+	var err error
+	if resp == nil {
+		if resp, err = w.reopen(nil); err != nil {
+			w.failed(err)
+			return
+		}
+	}
+	for {
+		err = w.pump(resp.Body.(*attempt))
+		resp.Body.Close()
+		if w.ctx.Err() != nil {
+			return
+		}
+		if err == nil || errors.Is(err, errPaused) {
+			ra.mu.Lock()
+			j, ok := job{}, len(w.f.workers) <= w.f.allowed(time.Now())
+			if ok {
+				j, ok = w.f.nextJob(w)
+			}
+			if ok {
+				w.h, w.off, w.end, w.gen = j.h, j.from, j.end, w.f.c.gen
+				w.req = cmp.Or(w.f.req, w.req)
+			}
+			ra.mu.Unlock()
+			if !ok {
+				return
+			}
+			resp, err = w.reopen(nil)
+		} else {
+			resp, err = w.reopen(err)
+		}
+		if err != nil {
+			w.failed(err)
+			return
+		}
+	}
+}
+
+// failed ends a worker no node could continue. A file that changed upstream
+// drops its old bytes; else, with no other worker left, readers waiting at
+// a gap give up, and their players re-request.
+func (w *worker) failed(err error) {
+	if w.ctx.Err() != nil {
+		return
+	}
+	ra := w.s.ra
+	ra.mu.Lock()
+	defer ra.mu.Unlock()
+	f := w.f
+	if errors.Is(err, errChanged) && f.c.gen == w.gen {
+		f.c.purge()
+	} else if len(f.workers) <= 1 {
+		f.broken = true
+	}
+	f.c.notify()
+	slog.Warn("stream ended early; the player will re-request", "session", w.play.Key(), "err", measure.Redact(err))
+}
+
+// start opens the first job on the session's media node, failing over if
 // the node cannot connect or its exit is forbidden by the upstream.
-func (fd *feed) start(rng string) (*http.Response, error) {
-	n := fd.play.Node()
+func (w *worker) start(rng string) (*http.Response, error) {
+	n := w.play.Node()
 	var tried []*nodes.Node
-	fd.meter.begin()
-	for attempt := range maxAttempts {
+	w.meter.begin()
+	for i := range maxAttempts {
 		tried = append(tried, n)
-		resp, err := fd.open(fd.ctx, n, rng, "")
+		resp, err := w.open(w.ctx, n, rng, "")
 		if err == nil {
-			if resp.StatusCode == http.StatusForbidden && fd.ctx.Err() == nil {
-				fd.s.forbidden(fd.play.Key(), n, "start")
-				if next := fd.play.Failover(tried...); next != nil && attempt+1 < maxAttempts {
+			if resp.StatusCode == http.StatusForbidden && w.ctx.Err() == nil {
+				w.s.forbidden(w.play.Key(), n, "start")
+				if next := w.play.Failover(tried...); next != nil && i+1 < maxAttempts {
 					resp.Body.Close()
 					n = next
 					continue
 				}
 				return resp, nil // preserve the final denial for the player
 			}
-			if n != fd.play.Node() {
-				fd.play.Switched(n, "error")
+			if n != w.play.Node() {
+				w.play.Switched(n, "error")
 			}
-			fd.node = n
+			w.node = n
+			w.setLive(resp.Body.(*attempt))
 			return resp, nil
 		}
-		if fd.ctx.Err() != nil {
-			return nil, fd.ctx.Err()
+		if w.ctx.Err() != nil {
+			return nil, w.ctx.Err()
 		}
-		if n = fd.play.Failover(tried...); n == nil {
+		if n = w.play.Failover(tried...); n == nil {
 			break
 		}
 	}
@@ -206,30 +254,26 @@ func (s *Server) forbidden(session string, n *nodes.Node, phase string) {
 // transport's timeouts. A redirect-fronted server's 302 is followed on the
 // same node, with the player's headers, and the final link is reused for
 // later seeks.
-func (fd *feed) open(ctx context.Context, n *nodes.Node, rng, ifRange string) (*http.Response, error) {
+func (w *worker) open(ctx context.Context, n *nodes.Node, rng, ifRange string) (*http.Response, error) {
 	actx, cancel := context.WithCancelCause(ctx)
 	watchdog := time.AfterFunc(answerAfter, func() { cancel(errStall) })
-	req := fd.req.Clone(actx)
+	req := w.req.Clone(actx)
 	setOrDel(req.Header, "Range", rng)
 	setOrDel(req.Header, "If-Range", ifRange)
 
-	resp, err := fd.s.fetch(n, req)
+	resp, err := w.s.fetch(n, req)
 	watchdog.Stop()
-	if err == nil && actx.Err() != nil { // it answered as time ran out, or as the span went
+	if err == nil && actx.Err() != nil { // it answered as time ran out, or as the file closed
 		resp.Body.Close()
 	}
 	if err != nil || actx.Err() != nil {
 		err = causeOf(actx, err)
-		fd.s.observe(ctx, n, resp, err)
+		w.s.observe(ctx, n, resp, err)
 		cancel(err)
 		return nil, err
 	}
-	fd.s.observe(ctx, n, resp, nil)
-	a := &attempt{resp.Body, actx, cancel}
-	fd.mu.Lock()
-	fd.live = a
-	fd.mu.Unlock()
-	resp.Body = a
+	w.s.observe(ctx, n, resp, nil)
+	resp.Body = &attempt{resp.Body, actx, cancel}
 	return resp, nil
 }
 
@@ -237,74 +281,95 @@ func (s *Server) fetch(n *nodes.Node, req *http.Request) (*http.Response, error)
 	if s.cfg.Load().Upstream.Redirect == "pass" {
 		return n.Media().RoundTrip(req)
 	}
-	key := n.ID + " " + req.URL.String()
-	if u, ok := s.links.get(key); ok {
+	raw := req.URL.String()
+	if lk, ok := s.links.get(n, raw); ok {
 		cdn := req.Clone(req.Context())
-		cdn.URL, cdn.Host = u, ""
+		cdn.URL, cdn.Host = lk.u, ""
 		resp, err := n.Media().RoundTrip(cdn)
 		if err != nil || resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusGone {
 			return resp, err
 		}
-		resp.Body.Close() // the signed link expired: resolve it again
-		s.links.drop(key)
+		resp.Body.Close() // the signed link expired, or is bound to another exit: resolve it again
+		s.links.refused(n, raw, lk)
 	}
 	client := &http.Client{Transport: n.Media()}
 	resp, err := retry5xx(req.Context(), func() (*http.Response, error) { return client.Do(req) })
 	if err == nil && resp.Request.URL.Host != req.URL.Host {
-		s.links.put(key, resp.Request.URL)
+		s.links.put(n, raw, resp.Request.URL)
 	}
 	return resp, err
 }
 
-// fill copies upstream into the span, resuming after every interruption
-// until the range is done, the span goes, or no node can continue.
-func (fd *feed) fill(ctx context.Context, resp *http.Response) error {
-	for {
-		err := fd.pump(resp.Body.(*attempt))
-		resp.Body.Close()
-		if err == nil || ctx.Err() != nil {
-			return err
-		}
-		if resp, err = fd.resume(ctx, err); err != nil {
-			if ctx.Err() == nil { // not the span going
-				slog.Warn("stream ended early; the player will re-request", "err", err)
-			}
-			return err
-		}
+// warm keeps a spare connection to where n reads the file, so a seek's
+// first request skips the connection's setup: it asks for one byte, which
+// leaves the connection idle in n's pool.
+func (s *Server) warm(ctx context.Context, n *nodes.Node, tmpl *http.Request) {
+	ctx, cancel := context.WithTimeout(ctx, answerAfter)
+	defer cancel()
+	req := tmpl.Clone(ctx)
+	req.Header.Set("Range", "bytes=0-0")
+	req.Header.Del("If-Range")
+	resp, err := s.fetch(n, req)
+	if err != nil {
+		return
 	}
+	io.Copy(io.Discard, io.LimitReader(resp.Body, chunkSize))
+	resp.Body.Close()
 }
 
-// pump reads one upstream response while the span has room. Its watchdog
-// fails the attempt when no byte arrives for 4 s while it has room.
-func (fd *feed) pump(a *attempt) error {
+// pump reads one upstream attempt into the store while the worker's head
+// has room, until its job ends: at the stretch's end, or at a byte held
+// already. Its watchdog fails the attempt when no byte arrives for 4 s while
+// it has room.
+func (w *worker) pump(a *attempt) error {
 	watchdog := time.AfterFunc(stallAfter, func() { a.cancel(errStall) })
 	defer watchdog.Stop()
 	buf := chunks.Get().(*[chunkSize]byte)
 	defer chunks.Put(buf)
-	ra := fd.s.ra
-	for fd.end < 0 || fd.off <= fd.end {
-		watchdog.Stop()
-		if err := fd.awaitRoom(a); err != nil {
-			return err
+	ra, f := w.s.ra, w.f
+	c := f.c
+	for {
+		ra.mu.Lock()
+		if w.done() {
+			ra.mu.Unlock()
+			return nil
 		}
+		if !w.room() {
+			watchdog.Stop()
+			if err := w.awaitRoom(a); err != nil {
+				ra.mu.Unlock()
+				return err
+			}
+			if w.done() {
+				ra.mu.Unlock()
+				return nil
+			}
+		}
+		size := min(chunkSize, w.end-w.off, w.last+1-w.off, blockSize-w.off%blockSize)
+		ra.mu.Unlock()
+
 		watchdog.Reset(stallAfter)
 		t0 := time.Now()
-		n, err := io.ReadFull(a, buf[:])
-		if s, ok := fd.meter.read(n, time.Since(t0)); ok {
-			fd.s.stats.Record(fd.node, s)
+		n, err := io.ReadFull(a, buf[:size])
+		if s, ok := w.meter.read(n, time.Since(t0)); ok {
+			w.s.stats.Record(w.node, s)
 		}
 		if n > 0 {
 			ra.mu.Lock()
-			kept := fd.sp.append(buf[:n])
-			fd.sp.f.fetched += int64(n)
-			ra.mu.Unlock()
-			if !kept {
-				return context.Canceled
+			to := w.off
+			if c.gen == w.gen {
+				to = c.store(w.off, buf[:n])
 			}
-			fd.off += int64(n)
+			held := to == w.off+int64(n)
+			w.off = to
+			f.fetched += int64(n)
+			ra.mu.Unlock()
+			if !held {
+				return nil // a write was refused: the job ends here
+			}
 		}
 		if err == io.EOF || err == io.ErrUnexpectedEOF {
-			if fd.end < 0 || fd.off > fd.end {
+			if w.off > w.last {
 				return nil
 			}
 			err = io.ErrUnexpectedEOF
@@ -313,24 +378,74 @@ func (fd *feed) pump(a *attempt) error {
 			return a.cause(err)
 		}
 	}
-	return nil
 }
 
-// awaitRoom waits until the span has room for more. When it stays full for
-// 30 s its players have paused or left: the upstream closes, and reopens at
-// the span's end once there is room. A redirect ends the wait at once.
-func (fd *feed) awaitRoom(a *attempt) error {
-	ra := fd.s.ra
-	ra.mu.Lock()
-	defer ra.mu.Unlock()
-	if fd.sp.room() {
-		return nil
+// skipThrough is the longest stretch of held bytes a worker reads through
+// and drops, rather than ending its job: shorter than what a reopen costs.
+const skipThrough = 2 << 20
+
+// done reports whether the worker's job ends at its position: the file
+// changed, the job is read, the bytes ahead are held for more than
+// skipThrough, or the next gap is an explore test's to fill, as nextJob
+// sees it. Requires ra.mu.
+func (w *worker) done() bool {
+	c, f := w.f.c, w.f
+	if c.gen != w.gen || w.off >= w.end || w.off > w.last {
+		return true
 	}
-	fd.meter.paused()
+	gap := w.off
+	if c.present(w.off) {
+		if gap = c.run(w.off, w.end); gap >= w.end || gap-w.off > skipThrough {
+			return true
+		}
+	}
+	t := f.probe
+	return t != nil && t.at <= gap && gap <= t.end && w.h != nil && !w.h.short()
+}
+
+// room reports whether the worker may read on: its head is being played and
+// holds less than its target; no other region is starved, unless its own
+// is; and memory allows, which never starves a region below minAhead.
+// Requires ra.mu.
+func (w *worker) room() bool {
+	h, f := w.h, w.f
+	now := time.Now()
+	if h == nil || !h.playing(now) {
+		return false
+	}
+	ahead := w.off - h.reach
+	if ahead >= h.target() {
+		if main, _ := f.lead(now); main == h {
+			f.filled = true
+		}
+		return false
+	}
+	if ahead < minAhead {
+		return true
+	}
+	for _, o := range f.heads {
+		if o != h && o.playing(now) && !o.fetched() && o.ahead() < min(minAhead, o.target()) {
+			return false // a seek: the new region first
+		}
+	}
+	if !f.ra.evict() {
+		f.limited = true
+		return false
+	}
+	return true
+}
+
+// awaitRoom waits until the worker has room, its job ended, or the file
+// changed. When it stays without room for 30 s its players have paused or
+// left: the attempt closes, and the job ends; a worker starts again once
+// there is need. A redirect ends the wait at once. Requires ra.mu.
+func (w *worker) awaitRoom(a *attempt) error {
+	c := w.f.c
+	w.meter.paused()
 	idle := time.NewTimer(pauseLimit)
 	defer idle.Stop()
-	for !fd.sp.room() {
-		switch fd.sp.waitOr(a.ctx, idle.C) {
+	for !w.room() && c.gen == w.gen && w.off < w.end && !c.present(w.off) {
+		switch c.waitOr(a.ctx, idle.C) {
 		case cancelled:
 			return context.Cause(a.ctx)
 		case alarmed:
@@ -341,50 +456,80 @@ func (fd *feed) awaitRoom(a *attempt) error {
 	return nil
 }
 
-// resume reopens the remaining range after an interruption. A controller's
-// switch goes to its choice; a stall or error fails over to the best
-// other node, or follows the session if another feed already moved it; a
-// pause reopens on the session's media node once the players have drained
-// half the read-ahead. Until the new attempt is past its ramp, the node is
-// not judged on what the feed delivers. Connection failures and final 403
-// responses try another untried node, within maxAttempts. Other HTTP errors
-// end the feed. If-Range guards against a file that changed: a 200 instead of 206.
-func (fd *feed) resume(ctx context.Context, cause error) (*http.Response, error) {
-	rng := fmt.Sprintf("bytes=%d-", fd.off)
-	if fd.end >= 0 {
-		rng += strconv.FormatInt(fd.end, 10)
+// urgent reports whether the worker's head is short enough of bytes that a
+// failing node must be replaced at once: under the controller's low mark.
+// Requires ra.mu.
+func (w *worker) urgent() bool {
+	h, f := w.h, w.f
+	if h == nil || f.bitrate <= 0 {
+		return true
 	}
-	fd.meter.begin()
+	return float64(h.ahead())*8/(f.bitrate*1e6) < lowMark.Seconds()
+}
+
+// lowMark is the read-ahead under which a stalled worker races two nodes.
+const lowMark = 10 * time.Second
+
+// reopen opens the rest of the worker's job: for a new job, on the session's
+// media node; after a controller's switch, on its choice; after a stall or
+// error, on the session's node if another worker already moved it, else on
+// the best other node, and on the next best at once too when the read-ahead
+// is low, keeping whichever answers first. Until the new attempt is past its
+// ramp, the node is not judged on what the worker delivers. Connection
+// failures and final 403 responses try another untried node, within
+// maxAttempts. Other HTTP errors end the worker. If-Range guards against a
+// file that changed: a 200 instead of 206.
+func (w *worker) reopen(cause error) (*http.Response, error) {
+	ra := w.s.ra
+	ra.mu.Lock()
+	off, end, c := w.off, w.end, w.f.c
+	total, validator, urgent := c.total, c.validator, w.urgent()
+	ra.mu.Unlock()
+	rng := fmt.Sprintf("bytes=%d-", off)
+	if end < total {
+		rng += strconv.FormatInt(end-1, 10)
+	}
+	ctx := w.ctx
 	var n *nodes.Node
 	var tried []*nodes.Node
 	lastErr := error(control.ErrNoNode)
-	reason := ""
+	reason, race := "", false
 	var sw switchTo
 	switch {
+	case cause == nil:
+		n = w.play.Node()
+		if n != w.node {
+			w.meter.begin()
+		} else {
+			w.meter.restart() // the same node, a new stretch: its setup is the node's own
+		}
 	case errors.As(cause, &sw):
 		n, reason = sw.n, sw.why
-	case errors.Is(cause, errPaused):
-		if err := fd.waitForRoom(ctx); err != nil {
-			return nil, err
-		}
-		n = fd.play.Node()
+		w.meter.begin()
 	default:
-		tried = append(tried, fd.node)
+		w.meter.begin()
+		tried = append(tried, w.node)
 		reason = "error"
 		if errors.Is(cause, errStall) {
 			reason = "stall"
 		}
-		fd.s.stats.Record(fd.node, measure.Sample{Kind: measure.KindPassive, Err: measure.Redact(cause)})
-		if n = fd.play.Node(); n == fd.node {
-			n = fd.play.Failover(fd.node)
+		w.s.stats.Record(w.node, measure.Sample{Kind: measure.KindPassive, Err: measure.Redact(cause)})
+		if n = w.play.Node(); n == w.node {
+			n = w.play.Failover(w.node)
 		}
+		race = urgent
 	}
-	for range maxAttempts {
-		if n == nil {
-			break
+	for attempts := 0; attempts < maxAttempts && n != nil; {
+		ns := []*nodes.Node{n}
+		if race {
+			if alt := w.play.Failover(append(tried, n)...); alt != nil {
+				ns = append(ns, alt)
+			}
+			race = false
 		}
-		tried = append(tried, n)
-		resp, err := fd.open(ctx, n, rng, fd.validator)
+		tried = append(tried, ns...)
+		attempts += len(ns)
+		got, resp, err := w.first(ctx, ns, rng, validator, off, total)
 		switch {
 		case err != nil:
 			lastErr = err
@@ -392,14 +537,15 @@ func (fd *feed) resume(ctx context.Context, cause error) (*http.Response, error)
 			resp.Body.Close()
 			lastErr = fmt.Errorf("upstream answered %s", resp.Status)
 			if ctx.Err() == nil {
-				fd.s.forbidden(fd.play.Key(), n, "resume")
+				w.s.forbidden(w.play.Key(), got, "resume")
 			}
 			reason = "error"
-		case resp.StatusCode == http.StatusPartialContent && fd.sameFile(resp):
-			fd.node = n
-			if n != fd.play.Node() {
-				fd.play.Switched(n, reason)
+		case resp.StatusCode == http.StatusPartialContent && w.sameFile(resp, off, total, validator):
+			w.node = got
+			if got != w.play.Node() {
+				w.play.Switched(got, cmp.Or(reason, "error"))
 			}
+			w.setLive(resp.Body.(*attempt))
 			return resp, nil
 		case resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent:
 			resp.Body.Close()
@@ -412,40 +558,103 @@ func (fd *feed) resume(ctx context.Context, cause error) (*http.Response, error)
 			return nil, ctx.Err()
 		}
 		reason = cmp.Or(reason, "error")
-		n = fd.play.Failover(tried...)
+		n = w.play.Failover(tried...)
 	}
 	return nil, lastErr
 }
 
-// waitForRoom waits until the span's players have drained half its
-// read-ahead.
-func (fd *feed) waitForRoom(ctx context.Context) error {
-	ra := fd.s.ra
-	ra.mu.Lock()
-	defer ra.mu.Unlock()
-	for !fd.sp.room() || fd.sp.ahead() > fd.sp.target()/2 {
-		if !fd.sp.wait(ctx) {
-			return ctx.Err()
+// first opens rng on every node of ns at once and returns the first answer
+// that resumes the file, closing the others; else the most telling failure:
+// another version, a denial, another answer, a transport error.
+func (w *worker) first(ctx context.Context, ns []*nodes.Node, rng, validator string, off, total int64) (*nodes.Node, *http.Response, error) {
+	type opened struct {
+		n    *nodes.Node
+		resp *http.Response
+		err  error
+	}
+	ch := make(chan opened, len(ns))
+	for _, n := range ns {
+		go func() {
+			resp, err := w.open(ctx, n, rng, validator)
+			ch <- opened{n, resp, err}
+		}()
+	}
+	var fails []opened
+	for i := range ns {
+		o := <-ch
+		if o.err == nil && o.resp.StatusCode == http.StatusPartialContent && w.sameFile(o.resp, off, total, validator) {
+			go func() { // the losers
+				for range len(ns) - i - 1 {
+					if l := <-ch; l.err == nil {
+						l.resp.Body.Close()
+					}
+				}
+			}()
+			for _, f := range fails {
+				if f.err == nil {
+					f.resp.Body.Close()
+				}
+			}
+			return o.n, o.resp, nil
+		}
+		fails = append(fails, o)
+	}
+	rank := func(o opened) int {
+		switch {
+		case o.err != nil:
+			return 0
+		case o.resp.StatusCode == http.StatusOK || o.resp.StatusCode == http.StatusPartialContent:
+			return 3
+		case o.resp.StatusCode == http.StatusForbidden:
+			return 2
+		}
+		return 1
+	}
+	best := slices.MaxFunc(fails, func(a, b opened) int { return cmp.Compare(rank(a), rank(b)) })
+	for _, f := range fails {
+		if f.err == nil && f.resp != best.resp {
+			f.resp.Body.Close()
 		}
 	}
-	return nil
+	return best.n, best.resp, best.err
 }
 
-func (fd *feed) parseRange(resp *http.Response) {
-	fd.validator = resp.Header.Get("ETag")
-	if fd.validator == "" || strings.HasPrefix(fd.validator, "W/") {
-		fd.validator = resp.Header.Get("Last-Modified")
-	}
+// parseRange reads an answer's version, size and range, and returns its
+// first byte, or -1.
+func (w *worker) parseRange(resp *http.Response) int64 {
+	w.validator = validatorOf(resp)
 	if first, last, total, ok := contentRange(resp.Header.Get("Content-Range")); ok {
-		fd.off, fd.end, fd.total = first, last, total
+		w.last, w.total = last, total
+		return first
 	} else if resp.ContentLength >= 0 {
-		fd.off, fd.end, fd.total = 0, resp.ContentLength-1, resp.ContentLength
+		w.last, w.total = resp.ContentLength-1, resp.ContentLength
+		return 0
 	}
+	return -1
 }
 
-func (fd *feed) sameFile(resp *http.Response) bool {
-	first, _, total, ok := contentRange(resp.Header.Get("Content-Range"))
-	return ok && first == fd.off && (fd.total < 0 || total == fd.total)
+// validatorOf names an answer's version: its strong ETag, or its
+// Last-Modified date.
+func validatorOf(resp *http.Response) string {
+	v := resp.Header.Get("ETag")
+	if v == "" || strings.HasPrefix(v, "W/") {
+		v = resp.Header.Get("Last-Modified")
+	}
+	return v
+}
+
+// sameFile reports whether resp resumes the version held from off: a server
+// that ignores If-Range is caught by the version it names.
+func (w *worker) sameFile(resp *http.Response, off, total int64, validator string) bool {
+	first, last, size, ok := contentRange(resp.Header.Get("Content-Range"))
+	if !ok || first != off || total >= 0 && size != total {
+		return false
+	}
+	if v := validatorOf(resp); validator != "" && v != "" && v != validator {
+		return false
+	}
+	w.last = last
+	return true
 }
 
 // contentRange parses "bytes first-last/total"; total is -1 for "*".

@@ -7,10 +7,14 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/zhousiru/embolt/internal/control"
 )
 
 // mediaUpstream serves file at /Videos/1/original.mp4 and counts the reads.
@@ -70,15 +74,26 @@ func jump(t *testing.T, url, device string, file []byte, first, n int) {
 	}
 }
 
-// heldSpans reports the spans of every file: where each holds bytes from
-// and to.
-func heldSpans(s *Server) [][2]int64 {
+// heldRuns reports the runs of bytes the store holds of every file.
+func heldRuns(s *Server) [][2]int64 {
 	s.ra.mu.Lock()
 	defer s.ra.mu.Unlock()
 	var out [][2]int64
-	for _, f := range s.ra.files {
-		for _, sp := range f.spans {
-			out = append(out, [2]int64{sp.from, sp.to})
+	for _, c := range s.ra.contents {
+		if !c.known() {
+			continue
+		}
+		for pos := int64(0); pos < c.total; {
+			if end := c.run(pos, c.total); end > pos {
+				out = append(out, [2]int64{pos, end})
+				pos = end
+				continue
+			}
+			next := c.nextHeld(pos, c.total)
+			if next == pos {
+				next++
+			}
+			pos = next
 		}
 	}
 	return out
@@ -97,9 +112,9 @@ func TestInterleavedJumpsShareOneFetch(t *testing.T) {
 	const audio, video = 2 << 20, 20 << 20
 	first := openMedia(t, px.URL, fmt.Sprintf("bytes=%d-", audio), "tv")
 	deadline := time.Now().Add(5 * time.Second)
-	for spans := heldSpans(s); len(spans) == 0 || spans[0][1] < video+(8<<20); spans = heldSpans(s) {
+	for runs := heldRuns(s); len(runs) == 0 || runs[0][1] < video+(8<<20); runs = heldRuns(s) {
 		if time.Now().After(deadline) {
-			t.Fatalf("the read-ahead never reached past the video region: %v", spans)
+			t.Fatalf("the read-ahead never reached past the video region: %v", runs)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -112,21 +127,181 @@ func TestInterleavedJumpsShareOneFetch(t *testing.T) {
 	if n := reads.Load(); n != 1 {
 		t.Errorf("upstream saw %d reads, want 1: every jump should come from the read-ahead", n)
 	}
-	if spans := heldSpans(s); len(spans) != 1 || spans[0][0] > audio {
-		t.Errorf("spans %v: the audio region should still be held, where the player left it", spans)
+	if runs := heldRuns(s); len(runs) != 1 || runs[0][0] > audio {
+		t.Errorf("runs %v: the audio region should still be held, where the player left it", runs)
 	}
 }
 
-// TestDevicesDoNotShare: a read-ahead belongs to one session.
-func TestDevicesDoNotShare(t *testing.T) {
-	file := randomFile(1 << 20)
-	upstream, reads := mediaUpstream(t, file)
-	px := newTestProxy(t, upstream.URL)
-	jump(t, px.URL, "tv", file, 0, 1000)
-	jump(t, px.URL, "phone", file, 0, 1000)
-	if n := reads.Load(); n != 2 {
-		t.Errorf("upstream saw %d reads for two devices, want 2", n)
+// TestSeekBackIsHeld: a player plays, seeks far ahead, then back to where
+// it was and to a little before: what was fetched before answers both, and
+// upstream reads only past it.
+func TestSeekBackIsHeld(t *testing.T) {
+	file := randomFile(64 << 20)
+	var mu sync.Mutex
+	var ranges []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		ranges = append(ranges, r.Header.Get("Range"))
+		mu.Unlock()
+		w.Header().Set("ETag", `"v1"`)
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(file))
+	}))
+	t.Cleanup(upstream.Close)
+	px := newTestProxy(t, upstream.URL, "control: {read_ahead: 1s}") // a 5 MB window at 40 Mbps
+	jump(t, px.URL, "tv", file, 0, 4<<20)
+	jump(t, px.URL, "tv", file, 40<<20, 1<<20) // a seek: upstream asked again
+	mu.Lock()
+	before := len(ranges)
+	mu.Unlock()
+	jump(t, px.URL, "tv", file, 3<<20, 1<<20)   // back to where it was
+	jump(t, px.URL, "tv", file, 1<<20, 512<<10) // and a little before
+	mu.Lock()
+	defer mu.Unlock()
+	if before != 2 || ranges[0] != "bytes=0-" || ranges[1] != fmt.Sprintf("bytes=%d-", 40<<20) {
+		t.Errorf("a play and a seek asked upstream for %q", ranges[:before])
 	}
+	for _, r := range ranges[before:] {
+		var first int64
+		fmt.Sscanf(r, "bytes=%d-", &first)
+		if first < 4<<20 {
+			t.Errorf("seeking back asked upstream for %q: those bytes were held", r)
+		}
+	}
+}
+
+// TestHeldAfterRestart: a disk cache outlives the process. A new run serves
+// what an earlier one fetched, to the same credential, without asking
+// upstream.
+func TestHeldAfterRestart(t *testing.T) {
+	file := randomFile(6 << 20)
+	upstream, reads := mediaUpstream(t, file)
+	dir := t.TempDir()
+	extra := "data_dir: " + dir + "\nmedia: {cache_mb: 64}"
+	s, _ := newTestServer(t, upstream.URL, extra)
+	px := httptest.NewServer(s)
+	jump(t, px.URL, "tv", file, 0, len(file))
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		s.ra.mu.Lock()
+		on := s.ra.onDisk
+		s.ra.mu.Unlock()
+		if on == int64(len(file)) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d bytes on disk, want the whole file", on)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	px.Close()
+	s.Close()
+
+	s2, _ := newTestServer(t, upstream.URL, extra)
+	px2 := httptest.NewServer(s2)
+	defer px2.Close()
+	before := reads.Load()
+	jump(t, px2.URL, "phone", file, 2<<20, 3<<20)
+	if n := reads.Load() - before; n != 0 {
+		t.Errorf("after a restart upstream was read %d times, want none", n)
+	}
+}
+
+// TestCredentialGatesHeldBytes: held bytes answer a request at once only
+// for a credential upstream served. Another device with the same token
+// shares them; another token makes upstream answer first, for one byte.
+func TestCredentialGatesHeldBytes(t *testing.T) {
+	file := randomFile(2 << 20)
+	var ranges []string
+	var mu sync.Mutex
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		ranges = append(ranges, r.URL.Query().Get("api_key")+" "+r.Header.Get("Range"))
+		mu.Unlock()
+		if r.URL.Query().Get("api_key") == "bad" {
+			http.Error(w, "no", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("ETag", `"v1"`)
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(file))
+	}))
+	defer upstream.Close()
+	px := newTestProxy(t, upstream.URL)
+	get := func(token, device string, first int) *http.Response {
+		req, _ := http.NewRequest(http.MethodGet, px.URL+"/Videos/1/original.mp4?Static=true&api_key="+token, nil)
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", first))
+		req.Header.Set("X-Emby-Device-Id", device)
+		resp, err := http.DefaultTransport.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp
+	}
+	get("good", "tv", 0)
+	get("good", "phone", 1000)
+	if resp := get("bad", "laptop", 1000); resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("a token upstream refuses got %d from held bytes, want upstream's 401", resp.StatusCode)
+	}
+	if resp := get("other", "laptop", 2000); resp.StatusCode != http.StatusPartialContent {
+		t.Errorf("another good token: %d", resp.StatusCode)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"good bytes=0-", "bad bytes=1000-1000", "other bytes=2000-2000"}
+	if !slices.Equal(ranges, want) {
+		t.Errorf("upstream saw %q, want %q", ranges, want)
+	}
+}
+
+// TestStripes: a file whose one connection delivers under its bitrate adds
+// a second, each fetching its own stretch, and the player gets every byte.
+func TestStripes(t *testing.T) {
+	file := randomFile(48 << 20)
+	var mu sync.Mutex
+	var ranges []string
+	var live, most atomic.Int32
+	// Each connection delivers 3 MB/s, 25 Mbps: under 1.5x the first-run 40 Mbps.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		ranges = append(ranges, r.Header.Get("Range"))
+		mu.Unlock()
+		n := live.Add(1)
+		defer live.Add(-1)
+		for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
+		}
+		w.Header().Set("ETag", `"v1"`)
+		http.ServeContent(&throttled{ResponseWriter: w, bps: 3 << 20}, r, "", time.Time{}, bytes.NewReader(file))
+	}))
+	t.Cleanup(upstream.Close)
+	px := newTestProxy(t, upstream.URL, "control: {read_ahead: 8s}", "media: {connections: 2, cache_mb: 0}")
+	resp := openMedia(t, px.URL, "bytes=0-", "tv")
+	defer resp.Body.Close()
+	got := make([]byte, 30<<20)
+	if _, err := io.ReadFull(resp.Body, got); err != nil || !bytes.Equal(got, file[:len(got)]) {
+		t.Fatalf("the player got wrong bytes (%v)", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if m := most.Load(); m < 2 { // a stretch cut short may linger upstream a moment
+		t.Errorf("upstream saw at most %d connections at once, want 2; ranges %q", m, ranges)
+	}
+	bounded := slices.ContainsFunc(ranges, func(r string) bool { return !strings.HasSuffix(r, "-") })
+	if !bounded {
+		t.Errorf("upstream saw %q, want stretches of a stripe", ranges)
+	}
+}
+
+// throttled writes at most bps bytes a second.
+type throttled struct {
+	http.ResponseWriter
+	bps int
+}
+
+func (t *throttled) Write(b []byte) (int, error) {
+	n, err := t.ResponseWriter.Write(b)
+	time.Sleep(time.Duration(n) * time.Second / time.Duration(t.bps))
+	return n, err
 }
 
 // TestWholeFileAndErrors: a read without Range gets the whole file as a 200;
@@ -174,7 +349,7 @@ func TestWholeFileAndErrors(t *testing.T) {
 // TestVersions: a player names the version of the file it reads. VLC sends
 // If-Match on every read once it knows the ETag; a player resuming a read
 // sends If-Range. When the header names the version the read-ahead holds,
-// the span answers, and every read shares the first's fetch; when it names
+// the store answers, and every read shares the first's fetch; when it names
 // another, the request goes to upstream, which answers 412 for If-Match and
 // the whole file for If-Range.
 func TestVersions(t *testing.T) {
@@ -197,7 +372,7 @@ func TestVersions(t *testing.T) {
 	}
 
 	for i, h := range []struct{ header, value string }{
-		{"If-Range", `"v1"`}, // opens the span
+		{"If-Range", `"v1"`}, // asks upstream
 		{"If-Range", `"v1"`},
 		{"If-Match", `"v1"`},
 		{"If-Match", `"v0", "v1"`},
@@ -245,16 +420,30 @@ func TestParseRange(t *testing.T) {
 	}
 }
 
-// testSpan is a span that answered, holding [from, to) with reach handed to
-// players, which delivered recent bytes lately, as of at.
-func testSpan(f *file, from, to, reach int64, recent float64, at time.Time, connected bool) *span {
-	sp := &span{f: f, ready: true, from: from, to: to, end: -1, reach: reach,
-		recent: recent, recentAt: at, readers: map[*reader]struct{}{}, wake: make(chan struct{})}
-	if connected {
-		sp.readers[&reader{pos: reach}] = struct{}{}
+// testFile is a file of a session as its first request leaves it.
+func testFile(total int64, bitrate float64) *file {
+	ra := newReadAhead("", 0)
+	c := ra.content("k")
+	c.total, c.validator = total, `"v1"`
+	f := &file{ra: ra, key: "k", c: c, workers: map[*worker]struct{}{}, bitrate: bitrate, window: 1 << 40, want: 1}
+	c.files++
+	ra.files["k"] = f
+	return f
+}
+
+// testHead is a head at reach whose store holds [from, to), which delivered
+// recent bytes lately, as of at.
+func testHead(f *file, from, to, reach int64, recent float64, at time.Time, connected bool) *head {
+	for i := from / blockSize; i < to/blockSize; i++ { // whole blocks, with no memory: only their places matter
+		n := f.c.blockLen(i)
+		f.c.blocks[i] = &block{p: n, lo: n, n: n}
 	}
-	f.spans = append(f.spans, sp)
-	return sp
+	h := &head{f: f, reach: reach, recent: recent, recentAt: at, readers: map[*reader]struct{}{}}
+	if connected {
+		h.readers[&reader{pos: reach}] = struct{}{}
+	}
+	f.heads = append(f.heads, h)
+	return h
 }
 
 // TestReadAheadIsTheShortestRegion: the read-ahead is counted in seconds of
@@ -268,18 +457,18 @@ func TestReadAheadIsTheShortestRegion(t *testing.T) {
 		return secs(time.Duration(bytes * 8 / (share * 8e6) * float64(time.Second)))
 	}
 
-	one := &file{bitrate: 8} // 1 MB/s
-	only := testSpan(one, 0, 20*mb, 10*mb, 1, now, true)
+	one := testFile(1000*mb, 8) // 1 MB/s
+	only := testHead(one, 0, 20*mb, 10*mb, 1, now, true)
 	if obs, main := one.observe(now, now); main != only || secs(obs.ReadAhead) != at(10*mb, 1) {
-		t.Errorf("one span: %v, main %v; want 10 MB at the full bitrate", obs.ReadAhead, main == only)
+		t.Errorf("one head: %v, main %v; want 10 MB at the full bitrate", obs.ReadAhead, main == only)
 	}
 
 	// A badly interleaved file: video plays 95% of the bytes, audio 5%. The
 	// audio's 1 MB lasts 1/0.05 times longer than at the full bitrate, but
 	// still less than the video's 50 MB.
-	mixed := &file{bitrate: 8}
-	video := testSpan(mixed, 0, 60*mb, 10*mb, 95, now, true)
-	testSpan(mixed, 100*mb, 102*mb, 101*mb, 5, now, false) // read within revisit
+	mixed := testFile(1000*mb, 8)
+	video := testHead(mixed, 0, 60*mb, 10*mb, 95, now, true)
+	testHead(mixed, 100*mb, 102*mb, 101*mb, 5, now, false) // read within revisit
 	if obs, main := mixed.observe(now, now); main != video || secs(obs.ReadAhead) != at(mb, 0.05) {
 		t.Errorf("interleaved: %v, main is video %v; want the audio's %.2fs", obs.ReadAhead, main == video, at(mb, 0.05))
 	}
@@ -288,47 +477,97 @@ func TestReadAheadIsTheShortestRegion(t *testing.T) {
 	// nothing ahead but cannot run dry; a connected region that has gone
 	// quiet holds a vanishing share, which lasts too long to matter. Neither
 	// is the shortest.
-	tail := &file{bitrate: 8}
-	testSpan(tail, 0, 60*mb, 10*mb, 50, now, true)
-	index := testSpan(tail, 90*mb, 100*mb, 100*mb, 50, now, true)
-	index.end = 100*mb - 1
-	testSpan(tail, 70*mb, 71*mb, 70*mb, 1e-12, now, true)
+	tail := testFile(100*mb, 8)
+	testHead(tail, 0, 60*mb, 10*mb, 50, now, true)
+	testHead(tail, 90*mb, 100*mb, 100*mb, 50, now, true)
+	testHead(tail, 70*mb, 71*mb, 70*mb, 1e-12, now, true)
 	if obs, _ := tail.observe(now, now); secs(obs.ReadAhead) != at(50*mb, 0.5) {
 		t.Errorf("with a fetched and a quiet region: %v, want the video's %.2fs", obs.ReadAhead, at(50*mb, 0.5))
 	}
 
-	// After a seek, the span left behind still holds a big history, but no
-	// player has read it within revisit: the new span alone counts.
-	seek := &file{bitrate: 8}
-	old := testSpan(seek, 0, 300*mb, 290*mb, 1e9, now.Add(-time.Hour), false)
+	// After a seek, the head left behind still holds a big history, but no
+	// player has read it within revisit: the new head alone counts.
+	seek := testFile(1000*mb, 8)
+	old := testHead(seek, 0, 300*mb, 290*mb, 1e9, now.Add(-time.Hour), false)
 	old.recentAt = now.Add(-2 * revisit)
-	jumped := testSpan(seek, 500*mb, 502*mb, 500*mb, 1, now, true)
+	jumped := testHead(seek, 500*mb, 502*mb, 500*mb, 1, now, true)
 	obs, main := seek.observe(now, now)
 	if main != jumped || secs(obs.ReadAhead) != at(2*mb, 1) {
-		t.Errorf("after a seek: %v, main is the new span %v; want the new span's 2 MB", obs.ReadAhead, main == jumped)
+		t.Errorf("after a seek: %v, main is the new head %v; want the new head's 2 MB", obs.ReadAhead, main == jumped)
 	}
 }
 
-// TestObserveFlowsOnlyPastEveryRamp: a step flows when every region being
-// played read from upstream past its ramp since the last step.
+// TestObserveFlowsOnlyPastEveryRamp: a step flows when every worker of the
+// regions being played read from upstream past its ramp since the last step.
 func TestObserveFlowsOnlyPastEveryRamp(t *testing.T) {
 	now := time.Now()
 	last := now.Add(-stepEvery)
-	f := &file{bitrate: 8}
-	video := testSpan(f, 0, 20<<20, 10<<20, 95, now, true)
-	audio := testSpan(f, 100<<20, 101<<20, 100<<20, 5, now, true)
-	video.feed, audio.feed = &feed{}, &feed{}
-	video.feed.meter.upAt.Store(last.Add(-time.Second).UnixNano())
-	audio.feed.meter.upAt.Store(last.Add(-time.Second).UnixNano())
+	f := testFile(1<<30, 8)
+	video := testHead(f, 0, 20<<20, 10<<20, 95, now, true)
+	audio := testHead(f, 100<<20, 101<<20, 100<<20, 5, now, true)
+	vw, aw := &worker{f: f, h: video}, &worker{f: f, h: audio}
+	f.workers[vw], f.workers[aw] = struct{}{}, struct{}{}
+	vw.meter.upAt.Store(last.Add(-time.Second).UnixNano())
+	aw.meter.upAt.Store(last.Add(-time.Second).UnixNano())
 	if obs, _ := f.observe(now, last); !obs.Flowing {
 		t.Error("both regions up since before the last step: not flowing")
 	}
-	audio.feed.meter.begin() // the audio region resumes on another node
+	aw.meter.begin() // the audio region resumes on another node
 	if obs, _ := f.observe(now, last); obs.Flowing {
 		t.Error("a region reopening: flowing")
 	}
-	audio.feed.meter.upAt.Store(now.Add(-time.Second).UnixNano())
+	aw.meter.upAt.Store(now.Add(-time.Second).UnixNano())
 	if obs, _ := f.observe(now, last); obs.Flowing {
 		t.Error("a region up only since mid-step: flowing")
+	}
+	delete(f.workers, aw)
+	if obs, _ := f.observe(now, last); obs.Flowing {
+		t.Error("a region short of bytes with nothing fetching: flowing")
+	}
+}
+
+// TestStripingWithoutGainStops: a file stripes while upstream delivers
+// under the bitrate; when two connections deliver no more than one did, it
+// reads on one again, and does not stripe on that node for a while.
+func TestStripingWithoutGainStops(t *testing.T) {
+	s, _ := newTestServer(t, "http://emby", "media: {connections: 2, cache_mb: 0}")
+	play, err := s.ctrl.Play("tv/1", 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer play.Release()
+	req, _ := http.NewRequest(http.MethodGet, "http://emby/Videos/42/stream", nil)
+	w := testWorker(s, "tv/1", play, req, 0, 1<<30, 1<<30, `"v1"`)
+	f := w.f
+	s.ra.mu.Lock()
+	defer s.ra.mu.Unlock()
+	f.bitrate, f.window, f.want = 40, 200<<20, 1
+	short := func(mbps float64) control.Observation {
+		return control.Observation{ReadAhead: 5 * time.Second, Fetched: mbps, Flowing: true}
+	}
+
+	f.adjust(short(30))
+	if f.want != 2 {
+		t.Fatalf("under the bitrate on one connection: want %d, want 2", f.want)
+	}
+	for range stripeTrial {
+		f.adjust(short(31))
+	}
+	if f.want != 1 {
+		t.Fatalf("two connections delivering what one did: want %d, want 1", f.want)
+	}
+	f.adjust(short(30))
+	if f.want != 1 {
+		t.Errorf("striped again on the node where it did not help")
+	}
+
+	// On a node where it helps, it stays.
+	f.noStripe = nil
+	f.adjust(short(30))
+	for range stripeTrial + 2 {
+		f.adjust(short(55))
+	}
+	if f.want != 2 {
+		t.Errorf("two connections delivering 55 Mbps over one's 30: want %d, want 2", f.want)
 	}
 }

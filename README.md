@@ -6,10 +6,12 @@ through the [mihomo](https://github.com/metacubex/mihomo) node best suited to it
 - **Control traffic** (browsing, API, images, websocket) rides one sticky
   *primary* node, the quickest to deliver a page of browsing: low latency and
   enough speed for its images. Images and subtitles come from a local disk cache.
-- **Video** rides a *media* node fast enough for the bitrate, through a 60 s
-  read-ahead buffer. When the media node stalls or fails, the stream resumes
-  on the best other node at the next byte, and the player never sees the
-  switch.
+- **Video** rides a *media* node fast enough for the bitrate, through a 120 s
+  read-ahead buffer, over two connections when one falls short. What it
+  fetched stays in memory and on disk, so a seek back, or a seek forward
+  into a stretch already read, plays at once. When the media node stalls
+  or fails, the stream resumes on the best other node at the next byte, and
+  the player never sees the switch.
 
 Nodes rank themselves from real traffic to your Emby server. One controller
 keeps each session on its node while the buffer holds, and moves it when the
@@ -135,7 +137,8 @@ minute) so health stays current. Exploration still tests nodes in any tier.
 Rates are learned from playback alone. Every stream samples its media node,
 and a session tests other nodes beside it: while its media node keeps
 reading, another node reads the stretch just past the read-ahead, up to
-32 MB for up to 8 s, and its bytes are dropped. A node that fails the test
+32 MB for up to 8 s. Its bytes join the read-ahead when the file's version
+and size match, and the media node's connections leave that stretch to it. A node that fails the test
 costs the session nothing. Every node takes its turn: never tested or
 measured first, then the one whose last test or sample came longest ago; a
 node tested or measured in the last 30 min waits, whether its test
@@ -143,6 +146,77 @@ succeeded or not. One test runs at a time, within a budget: after a test, a
 session waits until it has played 1/`probes.budget` (20×) the test's bytes,
 and at least 30 s. A test costs a second connection, through a second exit
 IP.
+
+## Read-ahead, seeks and striping
+
+Embolt assumes only what any Emby server guarantees: byte ranges on a
+static stream, an ETag or Last-Modified and a size that change when the
+file does, and a token on every request. What varies by server, such as
+whether a redirect link works through another exit IP, it learns as it goes.
+
+**One store per file.** Every byte fetched lands in a per-file store of
+1 MiB blocks, keyed by host, path and MediaSourceId, and shared by every
+session and player that reads that file. A seek opens a new *region* and
+keeps the old one: a seek back reads what is held without asking upstream,
+and a region a player returns to resumes where its bytes run out. Up to
+four regions per file read at once, the one being played first; a fresh
+seek takes priority until it holds 8 MiB. A region nobody reads for 30 s
+closes; its bytes stay.
+
+**Memory, then disk.** Memory holds up to 512 MiB of all files together.
+With `media.cache_mb` above 0, every full block is also written to
+`data_dir/media`, in 64 MiB segment files, and survives restarts. Past its
+size, it drops files nobody reads, least recently used first, then the
+segments of files being read that lie farthest behind, then ahead of,
+every player. Memory frees, in order:
+files nobody reads, least recently used; then bytes outside every
+player's read-ahead; then read-ahead already on disk, farthest first. It
+never frees the next bytes to be played, or read-ahead with no copy on
+disk. The read-ahead window is `control.read_ahead` at the bitrate, capped
+at 256 MiB in memory alone, or at a quarter of `media.cache_mb` (between
+256 MiB and 1 GiB) with the disk cache.
+
+**Held bytes are checked.** A held byte is served only to a request whose
+token upstream accepted for that file in the last 12 h: the token, in the
+query, `X-Emby-Token` or `Authorization`, is kept as a hash. Any other
+request asks upstream first, with a 1-byte range if the bytes are held.
+Every answer's ETag, Last-Modified and size are compared with what is
+held; a change drops the file's bytes.
+
+**Striping.** A file's main read starts on one connection. When the
+read-ahead is under half its window and upstream delivers under 1.5x the
+bitrate, it adds a connection, up to `media.connections` (default 2):
+each fetches its own *stripe*, about 6 s of what one connection delivers
+(8 to 64 MiB, and at most half the window per connection). Every stripe
+rides the session's media node, so a playback still reads through one exit
+IP. Once the read-ahead fills three steps running, it drops a connection.
+Many nodes cap each TCP flow, and two flows nearly double the rate; others
+(QUIC tunnels such as hysteria2, or a per-user rate limit) share one cap,
+and striping only adds setup. So when 3 steps of striping deliver less
+than 1.2x what one connection did, the file goes back to one connection
+on that node for 10 min. A connection kept warm with a 1-byte request
+every minute spares the next stripe its connection setup.
+
+**Failover in a hurry.** A stall or error with under 10 s of read-ahead
+opens the rest of the stretch on the two best other nodes at once and keeps
+whichever answers first; otherwise it opens on the best one.
+
+**Redirect links.** When Emby answers a stream with a redirect (a CDN or
+direct link), the link is cached for 10 min and shared by every node. If
+fresh links are refused through another exit twice, Embolt learns that
+this server binds links to the IP that resolved them, and each node then
+resolves its own.
+
+### Metrics
+
+Among its series, `/metrics` exports for the media store:
+
+| Metric | Says |
+| --- | --- |
+| `embolt_media_requests_total{answer}` | media requests answered from the store (`held`) or sent upstream (`upstream`) |
+| `embolt_media_first_byte_seconds` | time from a player's request to its first byte |
+| `embolt_media_connections` | upstream media connections open |
+| `embolt_media_cache_bytes` | bytes in the disk cache |
 
 ### Logs
 
@@ -156,6 +230,7 @@ shows the strategy at work:
 | `session` | every 30 s while it stays | read-ahead, deficit, whether it filled, what upstream delivered, its node's rate, verdict |
 | `move` | a step decides to switch | `reason` risk or faster, why, read-ahead, deficit, what upstream delivered, the fastest others |
 | `switched` | a feed reconnects on another node | `reason` risk, faster, stall or error, read-ahead, both nodes' rates |
+| `striping` | a file adds or drops a connection | connections, read-ahead, what upstream delivered, or why it dropped one |
 | `explore` / `explored` | a speed test starts / ends | the node, why it was tested, what it delivered, its rate after |
 | `primary switched` | the primary changes | burst times of both |
 | `control request failed over` | a control request is sent again on another node | path, both nodes, the error |
@@ -179,14 +254,20 @@ task gen         # regenerate web/src/api/types.gen.ts after changing internal/v
 task build       # bin/embolt with the pane embedded
 ```
 
+`embolt bench -item <id>` measures one file's delivery through the
+configured nodes at 1, 2 and 4 connections, with the config `serve` uses;
+it signs in with `EMBOLT_BENCH_USER` and `EMBOLT_BENCH_PASSWORD` (or
+`EMBOLT_BENCH_TOKEN`) and signs out at the end. `embolt bench -h` lists its
+flags.
+
 | Package | Holds |
 | --- | --- |
-| `cmd/embolt` | `serve`, `healthcheck`, `version` |
+| `cmd/embolt` | `serve`, `healthcheck`, `bench`, `version` |
 | `internal/config` | schema, defaults, validation, hot reload |
 | `internal/nodes` | subscriptions, the mihomo wrapper (only importer of mihomo), transports |
 | `internal/measure` | node estimates, breaker, ping |
 | `internal/control` | roles, switch and migration rules, speed tests, decision logs |
-| `internal/proxy` | ingress, classifier, PlaybackInfo, media lane, failover, HLS |
+| `internal/proxy` | ingress, classifier, PlaybackInfo, media lane and store, striping, failover, HLS |
 | `internal/cache` | image and subtitle disk LRU |
 | `internal/view` | secret-free DTOs, source of the TypeScript types |
 | `internal/webapi` | pane, API, metrics, event journal |

@@ -43,7 +43,7 @@ func TestForbiddenFailoverPreservesStream(t *testing.T) {
 					http.Error(w, "exit forbidden", http.StatusForbidden)
 					return
 				}
-				if midstream && (r.Header.Get("Range") != fmt.Sprintf("bytes=%d-%d", 1000+chunkSize, len(file)-1) || r.Header.Get("If-Range") != `"v1"`) {
+				if midstream && (r.Header.Get("Range") != fmt.Sprintf("bytes=%d-", 1000+chunkSize) || r.Header.Get("If-Range") != `"v1"`) {
 					t.Errorf("resume headers: Range=%q If-Range=%q", r.Header.Get("Range"), r.Header.Get("If-Range"))
 				}
 				http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(file))
@@ -162,8 +162,8 @@ func TestResumeHTTPErrorPolicy(t *testing.T) {
 			}
 			defer play.Release()
 			req, _ := http.NewRequest(http.MethodGet, upstream.URL+"/Videos/42/stream", nil)
-			fd := &feed{s: s, play: play, req: req, node: play.Node(), off: 100, end: 1023, total: 1024, validator: `"original"`}
-			resp, err := fd.resume(t.Context(), switchTo{play.Node(), "risk"})
+			w := testWorker(s, "tv/1", play, req, 100, 1024, 1024, `"original"`)
+			resp, err := w.reopen(switchTo{play.Node(), "risk"})
 			if resp != nil {
 				resp.Body.Close()
 				t.Fatal("unexpected successful resume")
@@ -303,9 +303,9 @@ func TestExpiredCachedLinkDoesNotTripBreaker(t *testing.T) {
 	n := play.Node()
 	req, _ := http.NewRequest(http.MethodGet, upstream.URL+"/Videos/42/stream", nil)
 	expired, _ := url.Parse(upstream.URL + "/expired")
-	s.links.put(n.ID+" "+req.URL.String(), expired)
-	fd := &feed{s: s, play: play, req: req, ctx: t.Context()}
-	resp, err := fd.open(t.Context(), n, "bytes=0-", "")
+	s.links.put(n, req.URL.String(), expired)
+	w := &worker{s: s, play: play, req: req, ctx: t.Context()}
+	resp, err := w.open(t.Context(), n, "bytes=0-", "")
 	if err != nil {
 		t.Fatal(err)
 	}

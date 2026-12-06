@@ -16,31 +16,65 @@ import (
 )
 
 // A test reads a stretch of a file through an explored node, beside the
-// main read's feed, which keeps reading on the media node: the bytes just
+// main read's workers, which keep reading on the media node: the bytes just
 // past its read-ahead window, up to control.ProbeBytes for up to
-// control.ProbeTime. It drops what it reads, so it shares nothing with the
-// read-ahead, and a node that fails it costs the session nothing.
+// control.ProbeTime. What it reads joins the store when the answer names the
+// version held, and is read-ahead for later; a node that fails it costs the
+// session nothing.
 
 var errUnserved = errors.New("not served") // the node answered, but not with the stretch
 
-// test is one speed test of a file's stretch. Its bytes are dropped, so it
-// never checks that the file is unchanged.
+// test is one speed test of a file's stretch.
 type test struct {
 	s         *Server
-	req       *http.Request // the main read's outbound template
+	req       *http.Request // the file's outbound template
 	from, end int64         // first and last byte
+	f         *file
+	c         *content // where its bytes go, if c is still at gen
+	gen       int
+	at        int64 // the next byte it stores, while it is f's probe
+	validator string
+	total     int64
 }
 
 // test plans a test of the stretch past main's window, or of the file's
-// last bytes when the window reaches its end. It requires ra.mu.
-func (f *file) test(main *span) test {
-	from := max(0, min(main.reach+f.window, f.total-control.ProbeBytes))
-	return test{s: main.feed.s, req: main.feed.req, from: from, end: min(from+control.ProbeBytes, f.total) - 1}
+// last bytes when the window reaches its end; nil if the file has no answer
+// yet. It requires ra.mu.
+func (f *file) test(main *head) *test {
+	c := f.c
+	if !c.known() || f.req == nil {
+		return nil
+	}
+	from := max(0, min(main.reach+f.window, c.total-control.ProbeBytes))
+	from -= from % blockSize
+	t := &test{s: f.s, f: f, req: f.req, from: from, at: from, end: min(from+control.ProbeBytes, c.total) - 1,
+		c: c, gen: c.gen, validator: c.validator, total: c.total}
+	if f.probe == nil {
+		// Workers leave the stretch to the test while it reads, rather than
+		// racing it block by block; then they fetch what it left.
+		f.probe = t
+	}
+	return t
+}
+
+// leave hands the test's stretch back to the workers.
+func (t *test) leave() {
+	if t.f == nil {
+		return
+	}
+	ra := t.s.ra
+	ra.mu.Lock()
+	defer ra.mu.Unlock()
+	if t.f.probe == t {
+		t.f.probe = nil
+		t.f.schedule()
+	}
 }
 
 // run reads the test through n and records what it says of n: its rate, or
 // a failure, which never counts against the session's media node.
-func (t test) run(ctx context.Context, play *control.Stream, n *nodes.Node) {
+func (t *test) run(ctx context.Context, play *control.Stream, n *nodes.Node) {
+	defer t.leave()
 	m := meter{kind: measure.KindExplore, warm: rampTime}
 	got, err := t.read(ctx, n, &m)
 	if smp, ok := m.end(); ok {
@@ -66,7 +100,7 @@ func (t test) run(ctx context.Context, play *control.Stream, n *nodes.Node) {
 // read fetches the stretch until it is done, its time is up, or the node
 // fails as a feed does: no answer within answerAfter, or no byte for
 // stallAfter. It returns the bytes read.
-func (t test) read(ctx context.Context, n *nodes.Node, m *meter) (int64, error) {
+func (t *test) read(ctx context.Context, n *nodes.Node, m *meter) (int64, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	watchdog := time.AfterFunc(answerAfter, func() { cancel(errStall) })
@@ -87,6 +121,11 @@ func (t test) read(ctx context.Context, n *nodes.Node, m *meter) (int64, error) 
 		}
 		return 0, errUnserved
 	}
+	ra := t.s.ra
+	keep := validatorOf(resp) == t.validator && contentTotal(resp) == t.total
+	if !keep {
+		t.leave()
+	}
 	buf := chunks.Get().(*[chunkSize]byte)
 	defer chunks.Put(buf)
 	var got int64
@@ -98,6 +137,14 @@ func (t test) read(ctx context.Context, n *nodes.Node, m *meter) (int64, error) 
 		if smp, ok := m.read(k, time.Since(t0)); ok {
 			t.s.stats.Record(n, smp)
 		}
+		if keep && k > 0 {
+			ra.mu.Lock()
+			if t.c.gen == t.gen {
+				t.c.store(t.from+got, buf[:k])
+			}
+			t.at = t.from + got + int64(k)
+			ra.mu.Unlock()
+		}
 		got += int64(k)
 		exploreBytes.Add(float64(k))
 		if err != nil {
@@ -105,6 +152,14 @@ func (t test) read(ctx context.Context, n *nodes.Node, m *meter) (int64, error) 
 		}
 	}
 	return got, nil
+}
+
+// contentTotal is the full size an answer's Content-Range names, or -1.
+func contentTotal(resp *http.Response) int64 {
+	if _, _, total, ok := contentRange(resp.Header.Get("Content-Range")); ok {
+		return total
+	}
+	return -1
 }
 
 // causeOf prefers why ctx was cancelled (a stall, the file closing) over the

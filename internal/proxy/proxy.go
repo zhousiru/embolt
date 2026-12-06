@@ -54,9 +54,17 @@ func New(cfg *config.Store, ctrl *control.Controller, stats *measure.Stats, c *c
 		cache:   c,
 		profile: p,
 		catalog: newCatalog(),
-		ra:      newReadAhead(),
 		links:   links{m: map[string]link{}},
 	}
+	first := cfg.Load()
+	s.ra = newReadAhead(mediaDir(first), first.Media.CacheMB<<20)
+	cfg.OnChange(func(c *config.Config) {
+		if mediaDir(c) == "" {
+			s.ra.setBudget(0)
+		} else {
+			s.ra.setBudget(c.Media.CacheMB << 20)
+		}
+	})
 	s.rp = &httputil.ReverseProxy{
 		Rewrite:        s.rewrite,
 		Transport:      routeTransport{s},
@@ -386,43 +394,74 @@ func (s *Server) observe(ctx context.Context, n *nodes.Node, resp *http.Response
 	}
 }
 
-// links caches where a redirect-fronted server sent a node, per node and
-// media URL, so seeks skip the front hop. IP-bound links stay with the node
-// that resolved them; a failover resolves again on its new node.
+// links caches where a redirect-fronted server sent a request, so seeks and
+// failovers skip the front hop. A link resolved through one node is tried
+// through the others too: many servers sign links for anyone who holds
+// them. When a link that fresh is refused through another exit twice, the
+// server binds links to the exit that resolved them, and from then on each
+// node resolves its own.
 type links struct {
-	mu sync.Mutex
-	m  map[string]link
+	mu    sync.Mutex
+	m     map[string]link // by node ID and media URL, and by media URL alone
+	bound int             // fresh links another exit was refused
 }
 
 type link struct {
 	u       *url.URL
+	by      string // the node that resolved it
+	at      time.Time
 	expires time.Time
 }
 
-const linkTTL = 10 * time.Minute
+const (
+	linkTTL   = 10 * time.Minute
+	freshLink = time.Minute // a link refused this young was not expired
+	boundAt   = 2           // refusals of fresh links that show links are bound
+)
 
-func (l *links) get(key string) (*url.URL, bool) {
+func (l *links) get(n *nodes.Node, raw string) (link, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	k, ok := l.m[key]
-	if !ok || time.Now().After(k.expires) {
-		delete(l.m, key)
-		return nil, false
+	now := time.Now()
+	keys := []string{n.ID + " " + raw}
+	if l.bound < boundAt {
+		keys = append(keys, raw)
 	}
-	return k.u, true
+	for _, k := range keys {
+		if lk, ok := l.m[k]; ok {
+			if now.Before(lk.expires) {
+				return lk, true
+			}
+			delete(l.m, k)
+		}
+	}
+	return link{}, false
 }
 
-func (l *links) put(key string, u *url.URL) {
+func (l *links) put(n *nodes.Node, raw string, u *url.URL) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if len(l.m) > catalogCap {
 		clear(l.m)
 	}
-	l.m[key] = link{u, time.Now().Add(linkTTL)}
+	now := time.Now()
+	lk := link{u, n.ID, now, now.Add(linkTTL)}
+	l.m[n.ID+" "+raw] = lk
+	l.m[raw] = lk
 }
 
-func (l *links) drop(key string) {
+// refused forgets a link upstream refused through n.
+func (l *links) refused(n *nodes.Node, raw string, lk link) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	delete(l.m, key)
+	for _, k := range []string{n.ID + " " + raw, raw} {
+		if o, ok := l.m[k]; ok && o.u.String() == lk.u.String() {
+			delete(l.m, k)
+		}
+	}
+	if lk.by != n.ID && time.Since(lk.at) < freshLink && l.bound < boundAt {
+		if l.bound++; l.bound == boundAt {
+			slog.Info("redirect links are bound to the exit that resolved them; each node resolves its own")
+		}
+	}
 }

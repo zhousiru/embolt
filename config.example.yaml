@@ -31,7 +31,13 @@ proxy-providers:
 #   media: ""
 
 # control:
-#   read_ahead: 60s         # media buffered ahead of the player
+#   read_ahead: 120s        # media buffered ahead of the player
+#
+# media:
+#   connections: 2          # most connections one file's main read stripes over, 1-8;
+#                           # 1 turns striping off
+#   cache_mb: 2048          # media kept on disk under data_dir/media; 0 keeps it in
+#                           # memory only. Turning it on or off needs a restart.
 
 # profile: upstream         # "local": progress, played, favorites, likes and
 #                           # preferences stay in data_dir/profile.json, so people

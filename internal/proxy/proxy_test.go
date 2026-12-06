@@ -169,7 +169,7 @@ func newTestServerNodes(t *testing.T, upstream, nodeYAML string, extra ...string
 proxies:
 `+nodeYAML+`
 probes: {budget: 0}
-data_dir: `+t.TempDir()+"\n"+strings.Join(extra, "\n"))
+`+dataDir(t, extra)+strings.Join(extra, "\n"))
 	store := config.Static(cfg)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -186,6 +186,16 @@ data_dir: `+t.TempDir()+"\n"+strings.Join(extra, "\n"))
 	s := New(store, ctrl, stats, cache.Open(t.TempDir(), 1<<20), p)
 	t.Cleanup(s.Close)
 	return s, pool
+}
+
+// dataDir is a temporary data_dir line, unless extra sets one.
+func dataDir(t *testing.T, extra []string) string {
+	for _, e := range extra {
+		if strings.Contains(e, "data_dir:") {
+			return ""
+		}
+	}
+	return "data_dir: " + t.TempDir() + "\n"
 }
 
 func mustParse(t *testing.T, upstream, extra string) *config.Config {
