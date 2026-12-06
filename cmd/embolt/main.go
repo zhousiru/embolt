@@ -22,6 +22,7 @@ const usage = `usage: embolt <command> [flags]
 commands:
   serve        run the proxy and the pane
   healthcheck  exit 0 if the local pane answers /healthz
+  bench        measure a file's delivery by connection count and node
   version      print the version
 `
 
@@ -35,6 +36,8 @@ func main() {
 	switch cmd {
 	case "serve":
 		err = serve(args)
+	case "bench":
+		err = bench(args)
 	case "healthcheck":
 		err = healthcheck(args)
 	case "version":
