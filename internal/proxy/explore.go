@@ -32,7 +32,8 @@ type test struct {
 	f         *file
 	c         *content // where its bytes go, if c is still at gen
 	gen       int
-	at        int64 // the next byte it stores, while it is f's probe
+	at        int64  // the next byte it stores, while it is f's probe
+	via       string // how it reached the file, for the log
 	validator string
 	total     int64
 }
@@ -94,7 +95,7 @@ func (t *test) run(ctx context.Context, play *control.Stream, n *nodes.Node) {
 	}
 	st := t.s.stats.State(n)
 	slog.Info("explored", "session", play.Key(), "node", n.Name, "mb", got>>20, "mbps", mbps,
-		"node_mbps", math.Round(st.Rate.Value*10)/10, "err", errMsg)
+		"node_mbps", math.Round(st.Rate.Value*10)/10, "link", t.via, "err", errMsg)
 }
 
 // read fetches the stretch until it is done, its time is up, or the node
@@ -108,10 +109,12 @@ func (t *test) read(ctx context.Context, n *nodes.Node, m *meter) (int64, error)
 	req := t.req.Clone(ctx)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", t.from, t.end))
 	req.Header.Del("If-Range")
-	resp, err := t.s.fetch(n, req)
+	resp, via, err := t.s.fetch(n, req)
+	t.via = via
 	if err != nil {
-		t.s.links.forget(n, req.URL.String())
-		return 0, causeOf(ctx, err)
+		err = causeOf(ctx, err)
+		t.s.links.forget(n, req.URL.String(), measure.Redact(err))
+		return 0, err
 	}
 	t.s.observe(ctx, n, resp, nil)
 	defer resp.Body.Close()

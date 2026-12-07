@@ -173,7 +173,7 @@ func TestLinksPerNode(t *testing.T) {
 	if lk, ok := s.links.get(a, "http://emby/v"); !ok || lk.u != u {
 		t.Fatal("a lost its own link")
 	}
-	s.links.forget(a, "http://emby/v")
+	s.links.forget(a, "http://emby/v", "stall")
 	if _, ok := s.links.get(a, "http://emby/v"); ok {
 		t.Error("a forgotten link still serves")
 	}

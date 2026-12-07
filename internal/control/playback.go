@@ -231,7 +231,7 @@ func (s *Stream) Step(o Observation) (*nodes.Node, string) {
 			p.logged = now
 			slog.Info("session", "session", p.key, "media", p.node.Name, "ahead_s", round1(p.ahead.Seconds()),
 				"deficit_s", round1(p.deficit.Seconds()), "full", p.full, "fetched_mbps", round1(o.Fetched), "node_mbps", mbpsLog(rate),
-				"bitrate_mbps", round1(p.bitrate), "verdict", why)
+				"bitrate_mbps", round1(p.bitrate), "conns", o.Conns, "verdict", why)
 		}
 		return nil, ""
 	}

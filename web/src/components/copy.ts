@@ -144,7 +144,22 @@ export function describe(e: Event): { text: string; category: Category; tone: To
     case 'media request forbidden':
       return { text: `Your server denied ${a.node} access to the video`, category: 'playback', tone: 'bad' }
     case 'stream ended early; the player will re-request':
-      return { text: 'Stream ended early. The player will reconnect.', category: 'playback', tone }
+      return { text: `No node could continue the stream${a.node ? ` after ${a.node}` : ''}. The player will reconnect.`, category: 'playback', tone }
+    case 'media attempt failed': {
+      const why = a.err === 'stall' ? (a.phase === 'answer' ? 'didn’t answer within 8 s' : 'stopped sending for 4 s') : `failed (${a.err})`
+      const after = a.phase === 'transfer' && a.mb ? ` after ${a.mb} MB` : ''
+      const pause = a.since_pause_s && Number(a.since_pause_s) < 10 ? ', right after a pause' : ''
+      const link = a.link === 'cached' ? ' through a cached stream link' : ''
+      return { text: `${a.node} ${why}${after}${link}${pause}`, category: 'playback', tone: 'warn' }
+    }
+    case 'raced':
+      return { text: `Tried ${a.nodes} at once. ${a.won} answered first.`, category: 'playback', tone }
+    case 'link dropped':
+      return { text: `Dropped ${a.node}’s stream link: ${a.why}. It will request a new one.`, category: 'nodes', tone }
+    case 'media cache: memory full; downloads wait':
+      return { text: `Media cache memory is full (${a.memory_mb} MB). Downloads wait for room.`, category: 'system', tone: 'warn' }
+    case 'media cache: disk behind; blocks kept in memory only':
+      return { text: 'Disk writes are falling behind. New video stays in memory only.', category: 'system', tone: 'warn' }
     case 'explore':
       return { text: `Speed test started on ${a.node}`, category: 'nodes', tone }
     case 'explored':

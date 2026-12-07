@@ -203,7 +203,7 @@ func (w *worker) failed(err error) {
 		f.broken = true
 	}
 	f.c.notify()
-	slog.Warn("stream ended early; the player will re-request", "session", w.play.Key(), "err", measure.Redact(err))
+	slog.Warn("stream ended early; the player will re-request", "session", w.play.Key(), "node", w.node.Name, "err", measure.Redact(err))
 }
 
 // start opens the first job on the session's media node, failing over if
@@ -261,7 +261,8 @@ func (w *worker) open(ctx context.Context, n *nodes.Node, rng, ifRange string) (
 	setOrDel(req.Header, "Range", rng)
 	setOrDel(req.Header, "If-Range", ifRange)
 
-	resp, err := w.s.fetch(n, req)
+	t0 := time.Now()
+	resp, via, err := w.s.fetch(n, req)
 	watchdog.Stop()
 	if err == nil && actx.Err() != nil { // it answered as time ran out, or as the file closed
 		resp.Body.Close()
@@ -270,16 +271,25 @@ func (w *worker) open(ctx context.Context, n *nodes.Node, rng, ifRange string) (
 		err = causeOf(actx, err)
 		w.s.observe(ctx, n, resp, err)
 		cancel(err)
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			slog.Warn("media attempt failed", "session", w.play.Key(), "node", n.Name, "phase", "answer",
+				"err", measure.Redact(err), "link", via, "took_s", round1(time.Since(t0).Seconds()))
+		}
 		return nil, err
 	}
 	w.s.observe(ctx, n, resp, nil)
-	resp.Body = &attempt{resp.Body, actx, cancel}
+	resp.Body = &attempt{ReadCloser: resp.Body, ctx: actx, cancel: cancel, node: n, via: via, opened: time.Now()}
 	return resp, nil
 }
 
-func (s *Server) fetch(n *nodes.Node, req *http.Request) (*http.Response, error) {
+// fetch sends req through n, through n's cached redirect link when it has
+// one, and says how it reached the file: "direct" from the server itself,
+// "cached" through a link resolved earlier, or "resolved" through a
+// redirect followed now.
+func (s *Server) fetch(n *nodes.Node, req *http.Request) (*http.Response, string, error) {
 	if s.cfg.Load().Upstream.Redirect == "pass" {
-		return n.Media().RoundTrip(req)
+		resp, err := n.Media().RoundTrip(req)
+		return resp, "direct", err
 	}
 	raw := req.URL.String()
 	if lk, ok := s.links.get(n, raw); ok {
@@ -287,17 +297,18 @@ func (s *Server) fetch(n *nodes.Node, req *http.Request) (*http.Response, error)
 		cdn.URL, cdn.Host = lk.u, ""
 		resp, err := n.Media().RoundTrip(cdn)
 		if err != nil || resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusGone {
-			return resp, err
+			return resp, "cached", err
 		}
 		resp.Body.Close() // the signed link expired: resolve it again
-		s.links.forget(n, raw)
+		s.links.forget(n, raw, fmt.Sprintf("refused with %d", resp.StatusCode))
 	}
 	client := &http.Client{Transport: n.Media()}
 	resp, err := retry5xx(req.Context(), func() (*http.Response, error) { return client.Do(req) })
 	if err == nil && resp.Request.URL.Host != req.URL.Host {
 		s.links.put(n, raw, resp.Request.URL)
+		return resp, "resolved", nil
 	}
-	return resp, err
+	return resp, "direct", err
 }
 
 // warm keeps a spare connection to where n reads the file, so a seek's
@@ -309,7 +320,7 @@ func (s *Server) warm(ctx context.Context, n *nodes.Node, tmpl *http.Request) {
 	req := tmpl.Clone(ctx)
 	req.Header.Set("Range", "bytes=0-0")
 	req.Header.Del("If-Range")
-	resp, err := s.fetch(n, req)
+	resp, _, err := s.fetch(n, req)
 	if err != nil {
 		return
 	}
@@ -336,7 +347,10 @@ func (w *worker) pump(a *attempt) error {
 		}
 		if !w.room() {
 			watchdog.Stop()
-			if err := w.awaitRoom(a); err != nil {
+			t0 := time.Now()
+			err := w.awaitRoom(a)
+			a.paused, a.resumed = a.paused+time.Since(t0), time.Now()
+			if err != nil {
 				ra.mu.Unlock()
 				return err
 			}
@@ -351,6 +365,7 @@ func (w *worker) pump(a *attempt) error {
 		watchdog.Reset(stallAfter)
 		t0 := time.Now()
 		n, err := io.ReadFull(a, buf[:size])
+		a.got += int64(n)
 		if s, ok := w.meter.read(n, time.Since(t0)); ok {
 			w.s.stats.Record(w.node, s)
 		}
@@ -514,7 +529,8 @@ func (w *worker) reopen(cause error) (*http.Response, error) {
 			reason = "stall"
 		}
 		w.s.stats.Record(w.node, measure.Sample{Kind: measure.KindPassive, Err: measure.Redact(cause)})
-		w.s.links.forget(w.node, w.req.URL.String()) // a link that stalled may be revoked: resolve it afresh
+		w.logFailed(cause)
+		w.s.links.forget(w.node, w.req.URL.String(), measure.Redact(cause)) // a link that stalled may be revoked: resolve it afresh
 		if n = w.play.Node(); n == w.node {
 			n = w.play.Failover(w.node)
 			race = urgent
@@ -595,6 +611,13 @@ func (w *worker) first(ctx context.Context, ns []*nodes.Node, rng, validator str
 				if f.err == nil {
 					f.resp.Body.Close()
 				}
+			}
+			if len(ns) > 1 {
+				names := make([]string, len(ns))
+				for i, n := range ns {
+					names[i] = n.Name
+				}
+				slog.Info("raced", "session", w.play.Key(), "nodes", strings.Join(names, ", "), "won", o.n.Name)
 			}
 			return o.n, o.resp, nil
 		}
@@ -679,6 +702,33 @@ type attempt struct {
 	io.ReadCloser
 	ctx    context.Context
 	cancel context.CancelCauseFunc
+
+	// For the log when it fails; touched only by the worker that reads it.
+	node    *nodes.Node
+	via     string        // how it reached the file: direct, cached or resolved
+	opened  time.Time     // when it answered
+	got     int64         // bytes read
+	paused  time.Duration // waiting for room, in all
+	resumed time.Time     // when it last came back from a wait
+}
+
+// logFailed says how the worker's live attempt ended, when cause failed it
+// mid-transfer: the node, the error, what it delivered first, whether it
+// went through a cached link, and whether it had just come back from a
+// pause, which a remote end may have closed meanwhile.
+func (w *worker) logFailed(cause error) {
+	w.mu.Lock()
+	a := w.live
+	w.mu.Unlock()
+	if a == nil || a.node == nil {
+		return
+	}
+	attrs := []any{"session", w.play.Key(), "node", a.node.Name, "phase", "transfer", "err", measure.Redact(cause),
+		"link", a.via, "mb", round1(float64(a.got) / (1 << 20)), "age_s", round1(time.Since(a.opened).Seconds())}
+	if a.paused > 0 {
+		attrs = append(attrs, "paused_s", round1(a.paused.Seconds()), "since_pause_s", round1(time.Since(a.resumed).Seconds()))
+	}
+	slog.Warn("media attempt failed", attrs...)
 }
 
 func (a *attempt) Close() error {

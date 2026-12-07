@@ -232,11 +232,16 @@ shows the strategy at work:
 | --- | --- | --- |
 | `media request forbidden` | a static media request returns a final 403 | session, node, status and start/resume/passthrough phase |
 | `playback started` | a session starts | its node, why, and the fastest nodes as `node Mbps` |
-| `session` | every 30 s while it stays | read-ahead, deficit, whether it filled, what upstream delivered, its node's rate, verdict |
+| `session` | every 30 s while it stays | read-ahead, deficit, whether it filled, what upstream delivered, its node's rate, connections, verdict |
 | `move` | a step decides to switch | `reason` risk or faster, why, read-ahead, deficit, what upstream delivered, the fastest others |
 | `switched` | a feed reconnects on another node | `reason` risk, faster, stall or error, read-ahead, both nodes' rates |
+| `media attempt failed` | an upstream media attempt fails | node, `phase` answer (no answer in 8 s) or transfer (no byte for 4 s, or an error), `link` direct, cached or resolved, MB read, age, and time since a pause |
+| `raced` | a failover opens two nodes at once | both nodes and the one that answered first |
+| `link dropped` | a node's cached redirect link is refused, stalls or fails | node, the link's host, why |
+| `stream ended early` | no node could continue a stream | node, error |
+| `media cache: memory full` / `disk behind` | memory cannot be freed, or disk writes lag (at most once a minute) | memory, disk, what was freed |
 | `striping` | a file adds or drops a connection | connections, read-ahead, what upstream delivered, or why it dropped one |
-| `explore` / `explored` | a speed test starts / ends | the node, why it was tested, what it delivered, its rate after |
+| `explore` / `explored` | a speed test starts / ends | the node, why it was tested, what it delivered, its rate after, its `link` |
 | `primary switched` | the primary changes | burst times of both |
 | `control request failed over` | a control request is sent again on another node | path, both nodes, the error |
 | `pinged` | each ping round | nodes, how many answered |

@@ -437,12 +437,17 @@ func (l *links) put(n *nodes.Node, raw string, u *url.URL) {
 	}
 	l.seen = true
 	l.m[linkKey(n, raw)] = link{u, time.Now().Add(linkTTL)}
+	slog.Debug("link resolved", "node", n.Name, "host", u.Host)
 }
 
-// forget drops the link n resolved for raw: upstream refused it, or an
-// attempt through it stalled or failed.
-func (l *links) forget(n *nodes.Node, raw string) {
+// forget drops the link n resolved for raw, saying why: upstream refused
+// it, or an attempt through it stalled or failed.
+func (l *links) forget(n *nodes.Node, raw, why string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	delete(l.m, linkKey(n, raw))
+	k := linkKey(n, raw)
+	if lk, ok := l.m[k]; ok {
+		delete(l.m, k)
+		slog.Info("link dropped", "node", n.Name, "host", lk.u.Host, "why", why)
+	}
 }

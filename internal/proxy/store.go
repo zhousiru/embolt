@@ -469,11 +469,17 @@ func (ra *readAhead) evict() bool {
 		}
 	}
 	slices.SortFunc(cands, func(a, b cand) int { return cmp.Or(cmp.Compare(a.rank, b.rank), cmp.Compare(a.key, b.key)) })
+	before := ra.held
 	for _, k := range cands {
 		if ra.held < maxHeld-maxHeld/16 {
 			break
 		}
 		k.c.freeMem(k.i, k.b)
+	}
+	if ra.held >= maxHeld && ra.quiet.ok("memory full", time.Minute) {
+		// What stays is read-ahead with no copy on disk, or bytes being written.
+		slog.Warn("media cache: memory full; downloads wait", "memory_mb", ra.held>>20,
+			"freed_mb", (before-ra.held)>>20, "disk_mb", ra.onDisk>>20)
 	}
 	return ra.held < maxHeld
 }
@@ -536,7 +542,31 @@ func (ra *readAhead) persist(c *content, i int64, b *block) {
 	case ra.writes <- blockRef{c, i, b, c.gen}:
 		b.dirty = true
 	default: // the disk is behind: the block stays in memory only
+		if ra.quiet.ok("disk behind", time.Minute) {
+			slog.Warn("media cache: disk behind; blocks kept in memory only", "queued", len(ra.writes),
+				"memory_mb", ra.held>>20, "disk_mb", ra.onDisk>>20)
+		}
 	}
+}
+
+// throttle lets a repeating condition log once per interval.
+type throttle struct {
+	mu   sync.Mutex
+	last map[string]time.Time
+}
+
+func (t *throttle) ok(key string, every time.Duration) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := time.Now()
+	if now.Sub(t.last[key]) < every {
+		return false
+	}
+	if t.last == nil {
+		t.last = map[string]time.Time{}
+	}
+	t.last[key] = now
+	return true
 }
 
 // segment returns c's segment si, opening its file; nil without a disk.

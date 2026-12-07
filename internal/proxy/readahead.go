@@ -84,6 +84,7 @@ type readAhead struct {
 	budget int64  // its size in bytes
 	onDisk int64
 	writes chan blockRef
+	quiet  throttle // repeating warnings
 	stop   context.CancelFunc
 	done   sync.WaitGroup // the disk's goroutines
 }
@@ -1114,7 +1115,7 @@ func (s *Server) passThrough(w http.ResponseWriter, req *http.Request, key strin
 			break
 		}
 		tried = append(tried, n)
-		resp, err := s.fetch(n, req.Clone(ctx))
+		resp, _, err := s.fetch(n, req.Clone(ctx))
 		s.observe(ctx, n, resp, err)
 		if err == nil {
 			if resp.StatusCode == http.StatusForbidden && ctx.Err() == nil {
