@@ -110,6 +110,7 @@ func (t *test) read(ctx context.Context, n *nodes.Node, m *meter) (int64, error)
 	req.Header.Del("If-Range")
 	resp, err := t.s.fetch(n, req)
 	if err != nil {
+		t.s.links.forget(n, req.URL.String())
 		return 0, causeOf(ctx, err)
 	}
 	t.s.observe(ctx, n, resp, nil)

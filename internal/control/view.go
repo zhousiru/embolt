@@ -285,6 +285,8 @@ func errClass(err string) string {
 	switch e := strings.ToLower(err); {
 	case e == "":
 		return ""
+	case e == "stall":
+		return "stall"
 	case strings.Contains(e, "timeout"), strings.Contains(e, "deadline"):
 		return "timeout"
 	case strings.Contains(e, "refused"):

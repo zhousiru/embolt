@@ -87,19 +87,14 @@ func (s *Server) Store() view.Store {
 	return v
 }
 
-// Links reports what the server's redirects showed: "none" seen yet,
-// "shared" when a link resolved through one exit serves through others, or
-// "bound" once the server is seen binding links to the exit that resolved
-// them.
+// Links reports what the server's redirects showed: "none" seen yet, or
+// "node" once a link was cached, each node resolving its own.
 func (s *Server) Links() string {
 	l := &s.links
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	switch {
-	case l.bound >= boundAt:
-		return "bound"
-	case l.seen:
-		return "shared"
+	if l.seen {
+		return "node"
 	}
 	return "none"
 }

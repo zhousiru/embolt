@@ -289,8 +289,8 @@ func (s *Server) fetch(n *nodes.Node, req *http.Request) (*http.Response, error)
 		if err != nil || resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusGone {
 			return resp, err
 		}
-		resp.Body.Close() // the signed link expired, or is bound to another exit: resolve it again
-		s.links.refused(n, raw, lk)
+		resp.Body.Close() // the signed link expired: resolve it again
+		s.links.forget(n, raw)
 	}
 	client := &http.Client{Transport: n.Media()}
 	resp, err := retry5xx(req.Context(), func() (*http.Response, error) { return client.Do(req) })
@@ -514,10 +514,11 @@ func (w *worker) reopen(cause error) (*http.Response, error) {
 			reason = "stall"
 		}
 		w.s.stats.Record(w.node, measure.Sample{Kind: measure.KindPassive, Err: measure.Redact(cause)})
+		w.s.links.forget(w.node, w.req.URL.String()) // a link that stalled may be revoked: resolve it afresh
 		if n = w.play.Node(); n == w.node {
 			n = w.play.Failover(w.node)
-		}
-		race = urgent
+			race = urgent
+		} // else another worker of the session moved it already: follow, rather than race it elsewhere
 	}
 	for attempts := 0; attempts < maxAttempts && n != nil; {
 		ns := []*nodes.Node{n}

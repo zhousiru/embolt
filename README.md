@@ -155,8 +155,7 @@ IP.
 
 Embolt assumes only what any Emby server guarantees: byte ranges on a
 static stream, an ETag or Last-Modified and a size that change when the
-file does, and a token on every request. What varies by server, such as
-whether a redirect link works through another exit IP, it learns as it goes.
+file does, and a token on every request.
 
 **One store per file.** Every byte fetched lands in a per-file store of
 1 MiB blocks, keyed by host, path and MediaSourceId, and shared by every
@@ -203,13 +202,15 @@ every minute spares the next stripe its connection setup.
 
 **Failover in a hurry.** A stall or error with under 10 s of read-ahead
 opens the rest of the stretch on the two best other nodes at once and keeps
-whichever answers first; otherwise it opens on the best one.
+whichever answers first; otherwise it opens on the best one. A connection
+whose session another connection has already moved follows it there.
 
 **Redirect links.** When Emby answers a stream with a redirect (a CDN or
-direct link), the link is cached for 10 min and shared by every node. If
-fresh links are refused through another exit twice, Embolt learns that
-this server binds links to the IP that resolved them, and each node then
-resolves its own.
+direct link), the node that resolved the link caches it for 10 min. A link
+is never used through another node: a signed link seen from a second exit
+IP is often revoked or left to hang rather than refused, which stalls every
+node. A link that is refused, stalls or fails is dropped, and the next
+attempt resolves a fresh one.
 
 ### Metrics
 

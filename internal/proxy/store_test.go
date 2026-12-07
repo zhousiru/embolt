@@ -160,26 +160,24 @@ func TestCredential(t *testing.T) {
 	}
 }
 
-// TestSharedLinks: a link one node resolved serves the others, until fresh
-// links are refused through other exits twice: then each node resolves its
-// own.
-func TestSharedLinks(t *testing.T) {
+// TestLinksPerNode: a link one node resolved never serves another, and a
+// link forgotten after a failure is resolved afresh.
+func TestLinksPerNode(t *testing.T) {
 	s, pool := newTestServerNodes(t, "http://emby", fourDirectNodes)
 	a, b := pool.All()[0], pool.All()[1]
 	u := mustURL(t, "http://cdn/x?sig=1")
 	s.links.put(a, "http://emby/v", u)
-	if lk, ok := s.links.get(b, "http://emby/v"); !ok || lk.u != u {
-		t.Fatal("a link resolved through a did not serve b")
-	}
-	for range boundAt {
-		lk, _ := s.links.get(b, "http://emby/v")
-		s.links.refused(b, "http://emby/v", lk)
-		s.links.put(a, "http://emby/v", u)
-	}
 	if _, ok := s.links.get(b, "http://emby/v"); ok {
-		t.Error("after two refusals of fresh links, b still uses a's link")
+		t.Fatal("a link resolved through a served b")
 	}
-	if _, ok := s.links.get(a, "http://emby/v"); !ok {
-		t.Error("a lost its own link")
+	if lk, ok := s.links.get(a, "http://emby/v"); !ok || lk.u != u {
+		t.Fatal("a lost its own link")
+	}
+	s.links.forget(a, "http://emby/v")
+	if _, ok := s.links.get(a, "http://emby/v"); ok {
+		t.Error("a forgotten link still serves")
+	}
+	if s.Links() != "node" {
+		t.Errorf("Links() = %q, want node", s.Links())
 	}
 }

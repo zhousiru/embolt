@@ -51,6 +51,7 @@ export const healthStates: Record<string, { label: string; tone: Tone; help: str
 /** Why a node's last request failed. */
 export const failures: Record<string, string> = {
   denied: 'Your server denied access (403)',
+  stall: 'Stalled: no data for 4 s',
   timeout: 'Timed out',
   refused: 'Connection refused',
   reset: 'Connection reset',
@@ -67,8 +68,7 @@ export const roles: Record<string, { label: string; help: string }> = {
 
 export const linkModes: Record<string, { label: string; help: string }> = {
   none: { label: 'No redirects seen', help: 'Your server streams directly' },
-  shared: { label: 'Shared across nodes', help: 'A stream link resolved through one node also works through others' },
-  bound: { label: 'Tied to each node', help: 'Your server only accepts a stream link from the node that requested it, so each node gets its own' },
+  node: { label: 'Resolved per node', help: 'Your server redirects video to a direct link. Each node requests its own and keeps it for 10 min.' },
 }
 
 /** A span of seconds, rounded to what matters: 42 s, 38 min, 1 h 52 min. */
@@ -167,8 +167,6 @@ export function describe(e: Event): { text: string; category: Category; tone: To
       return { text: `Browsing moved from ${a.from || 'none'} to ${a.to}`, category: 'browsing', tone: 'accent' }
     case 'control request failed over':
       return { text: `A browsing request failed on ${a.from} and was sent again through ${a.to}`, category: 'browsing', tone: 'warn' }
-    case 'redirect links are bound to the exit that resolved them; each node resolves its own':
-      return { text: 'Your server ties stream links to each node. Each node now gets its own.', category: 'system', tone: 'accent' }
     case 'config reloaded':
       return { text: 'Settings reloaded', category: 'system', tone: 'good' }
     case 'config reloaded; listener, upstream, dns and data_dir changes apply after a restart':
