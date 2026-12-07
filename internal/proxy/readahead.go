@@ -648,6 +648,7 @@ func (f *file) supervise(ctx context.Context) {
 			f.adjust(obs)
 			f.schedule()
 		}
+		obs.Conns = f.want
 		f.limited = false
 		var t *test
 		warm := main != nil && f.want == 1 && step%warmEvery == 0 && f.req != nil
@@ -830,6 +831,7 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request, target *url
 				f.req = req
 			}
 			mediaRequests.WithLabelValues("held").Inc()
+			s.answered.held.Add(1)
 			ra.mu.Unlock()
 			s.read(w, r, h, rd, last, t0)
 			return
@@ -866,6 +868,7 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request, target *url
 			return
 		}
 		mediaRequests.WithLabelValues("upstream").Inc()
+		s.answered.upstream.Add(1)
 		s.read(w, r, h, rd, last, t0)
 		return
 	}

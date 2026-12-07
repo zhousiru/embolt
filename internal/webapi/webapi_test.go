@@ -46,7 +46,7 @@ data_dir: ` + t.TempDir()))
 	time.Sleep(2 * time.Second) // a failed refresh and a ping round
 
 	h := New(Deps{Cfg: store, Ctrl: ctrl, Journal: journal, UI: fstest.MapFS{"_shell.html": {Data: []byte("shell")}}})
-	paths := []string{"/api/v1/status", "/api/v1/nodes", "/api/v1/events", "/metrics", "/"}
+	paths := []string{"/api/v1/status", "/api/v1/nodes", "/api/v1/settings", "/api/v1/events", "/metrics", "/"}
 	for _, n := range pool.All() {
 		paths = append(paths, "/api/v1/nodes/"+n.ID)
 	}

@@ -12,6 +12,7 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as AppRouteImport } from './routes/_app'
 import { Route as AppIndexRouteImport } from './routes/_app/index'
 import { Route as AppEventsRouteImport } from './routes/_app/events'
+import { Route as AppSettingsRouteImport } from './routes/_app/settings'
 import { Route as AppNodesIndexRouteImport } from './routes/_app/nodes.index'
 import { Route as AppNodesIdRouteImport } from './routes/_app/nodes.$id'
 import { Route as AppSessionsIndexRouteImport } from './routes/_app/sessions.index'
@@ -29,6 +30,11 @@ const AppIndexRoute = AppIndexRouteImport.update({
 const AppEventsRoute = AppEventsRouteImport.update({
   id: '/events',
   path: '/events',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppSettingsRoute = AppSettingsRouteImport.update({
+  id: '/settings',
+  path: '/settings',
   getParentRoute: () => AppRoute,
 } as any)
 const AppNodesIndexRoute = AppNodesIndexRouteImport.update({
@@ -55,6 +61,7 @@ const AppSessionsKeyRoute = AppSessionsKeyRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof AppIndexRoute
   '/events': typeof AppEventsRoute
+  '/settings': typeof AppSettingsRoute
   '/nodes/$id': typeof AppNodesIdRoute
   '/sessions/$key': typeof AppSessionsKeyRoute
   '/nodes/': typeof AppNodesIndexRoute
@@ -62,6 +69,7 @@ export interface FileRoutesByFullPath {
 }
 export interface FileRoutesByTo {
   '/events': typeof AppEventsRoute
+  '/settings': typeof AppSettingsRoute
   '/': typeof AppIndexRoute
   '/nodes/$id': typeof AppNodesIdRoute
   '/sessions/$key': typeof AppSessionsKeyRoute
@@ -72,6 +80,7 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/_app': typeof AppRouteWithChildren
   '/_app/events': typeof AppEventsRoute
+  '/_app/settings': typeof AppSettingsRoute
   '/_app/': typeof AppIndexRoute
   '/_app/nodes/$id': typeof AppNodesIdRoute
   '/_app/sessions/$key': typeof AppSessionsKeyRoute
@@ -81,13 +90,27 @@ export interface FileRoutesById {
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
-    '/' | '/events' | '/nodes/$id' | '/sessions/$key' | '/nodes/' | '/sessions/'
+    | '/'
+    | '/events'
+    | '/settings'
+    | '/nodes/$id'
+    | '/sessions/$key'
+    | '/nodes/'
+    | '/sessions/'
   fileRoutesByTo: FileRoutesByTo
-  to: '/events' | '/' | '/nodes/$id' | '/sessions/$key' | '/nodes' | '/sessions'
+  to:
+    | '/events'
+    | '/settings'
+    | '/'
+    | '/nodes/$id'
+    | '/sessions/$key'
+    | '/nodes'
+    | '/sessions'
   id:
     | '__root__'
     | '/_app'
     | '/_app/events'
+    | '/_app/settings'
     | '/_app/'
     | '/_app/nodes/$id'
     | '/_app/sessions/$key'
@@ -120,6 +143,13 @@ declare module '@tanstack/react-router' {
       path: '/events'
       fullPath: '/events'
       preLoaderRoute: typeof AppEventsRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/settings': {
+      id: '/_app/settings'
+      path: '/settings'
+      fullPath: '/settings'
+      preLoaderRoute: typeof AppSettingsRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/nodes/': {
@@ -155,6 +185,7 @@ declare module '@tanstack/react-router' {
 
 interface AppRouteChildren {
   AppEventsRoute: typeof AppEventsRoute
+  AppSettingsRoute: typeof AppSettingsRoute
   AppIndexRoute: typeof AppIndexRoute
   AppNodesIdRoute: typeof AppNodesIdRoute
   AppSessionsKeyRoute: typeof AppSessionsKeyRoute
@@ -164,6 +195,7 @@ interface AppRouteChildren {
 
 const AppRouteChildren: AppRouteChildren = {
   AppEventsRoute: AppEventsRoute,
+  AppSettingsRoute: AppSettingsRoute,
   AppIndexRoute: AppIndexRoute,
   AppNodesIdRoute: AppNodesIdRoute,
   AppSessionsKeyRoute: AppSessionsKeyRoute,

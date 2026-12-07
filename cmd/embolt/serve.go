@@ -62,7 +62,7 @@ func serve(args []string) error {
 	px := proxy.New(store, ctrl, stats, cache.Open(filepath.Join(cfg.DataDir, "cache"), cfg.Cache.SizeMB<<20), prof)
 	pane := webapi.New(webapi.Deps{
 		Cfg: store, Ctrl: ctrl, Journal: journal, UI: web.UI(),
-		Version: version, Started: time.Now(), Items: px,
+		Version: version, Started: time.Now(), Items: px, Media: px,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

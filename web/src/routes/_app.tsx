@@ -1,5 +1,6 @@
 import { Link, Outlet, createFileRoute } from '@tanstack/react-router'
 import { useStatus } from '#/api/client'
+import { Banner, clock } from '#/components/ui'
 
 export const Route = createFileRoute('/_app')({ component: Layout, ssr: false })
 
@@ -7,7 +8,8 @@ const pages = [
   { to: '/', label: 'Overview' },
   { to: '/nodes', label: 'Nodes' },
   { to: '/sessions', label: 'Sessions' },
-  { to: '/events', label: 'Events' },
+  { to: '/events', label: 'Activity' },
+  { to: '/settings', label: 'Settings' },
 ] as const
 
 function Layout() {
@@ -36,7 +38,7 @@ function Layout() {
               </Link>
             ))}
           </nav>
-          <div className="ml-auto flex items-center gap-2 text-xs text-zinc-500" title={live ? 'Live' : 'Reconnecting'}>
+          <div className="ml-auto flex items-center gap-2 text-xs text-zinc-500" title={live ? 'Live. Updates every second.' : 'Can’t reach Embolt. Retrying.'}>
             {status && <span className="hidden sm:inline">{status.version}</span>}
             <span className="relative flex size-2">
               {live && <span className="absolute inset-0 animate-ping rounded-full bg-emerald-400 opacity-60" />}
@@ -45,8 +47,15 @@ function Layout() {
           </div>
         </div>
       </header>
-      <main className="mx-auto max-w-6xl px-4 py-6 sm:px-6 sm:py-8">
-        <Outlet />
+      <main className="mx-auto max-w-6xl space-y-6 px-4 py-6 sm:px-6 sm:py-8">
+        {status?.reloadError && (
+          <Banner tone="bad" title={`Couldn’t load config.yaml at ${clock(status.reloadError)}`}>
+            Embolt is still using the previous settings. Check the logs for the line at fault, then save the file again.
+          </Banner>
+        )}
+        <div>
+          <Outlet />
+        </div>
       </main>
     </div>
   )

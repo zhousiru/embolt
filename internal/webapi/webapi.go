@@ -4,11 +4,14 @@
 package webapi
 
 import (
+	"cmp"
 	"crypto/subtle"
 	"encoding/json"
 	"io/fs"
+	"maps"
 	"net/http"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,6 +31,14 @@ type Deps struct {
 	Version string
 	Started time.Time
 	Items   Items // nil leaves sessions unnamed
+	Media   Media // nil shows no store
+}
+
+// Media shows the media store.
+type Media interface {
+	Files(sessionKey string) []view.File
+	Store() view.Store
+	Links() string
 }
 
 // Items names what sessions play and serves their thumbnails.
@@ -54,6 +65,14 @@ func New(d Deps) http.Handler {
 			}
 		}
 		testing, paused := d.Ctrl.Testing()
+		loaded, failed := d.Cfg.Loaded()
+		if !failed.After(loaded) {
+			failed = time.Time{}
+		}
+		st, links := view.Store{}, "none"
+		if d.Media != nil {
+			st, links = d.Media.Store(), d.Media.Links()
+		}
 		reply(w, view.Status{
 			Version:     d.Version,
 			Started:     d.Started,
@@ -67,7 +86,14 @@ func New(d Deps) http.Handler {
 			Sessions:    d.named(d.Ctrl.Sessions()),
 			Recent:      d.named(d.Ctrl.Recent()),
 			Limits:      d.Ctrl.Limits(),
+			Store:       st,
+			Links:       links,
+			Reloaded:    loaded,
+			ReloadError: failed,
 		})
+	})
+	mux.HandleFunc("GET /api/v1/settings", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, d.settings())
 	})
 	mux.HandleFunc("GET /api/v1/nodes", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, d.Ctrl.Nodes())
@@ -94,6 +120,10 @@ func New(d Deps) http.Handler {
 		if s.Session != nil {
 			s.Session = &d.named([]view.Session{*s.Session})[0]
 		}
+		s.Files = []view.File{}
+		if d.Media != nil && s.Session != nil && s.Session.Ended.IsZero() {
+			s.Files = d.Media.Files(key)
+		}
 		reply(w, s)
 	})
 	mux.HandleFunc("GET /api/v1/items/{id}/image", func(w http.ResponseWriter, r *http.Request) {
@@ -111,6 +141,43 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
 	mux.Handle("GET /", spa(d.UI))
 	return guard(d.Cfg, mux)
+}
+
+// settings shows the config in effect, leaving out every URL, path and
+// credential.
+func (d Deps) settings() view.Settings {
+	cfg := d.Cfg.Load()
+	filtered := d.Ctrl.Filtered()
+	counts := map[string]int{}
+	for _, n := range d.Ctrl.NodeProviders() {
+		counts[n]++
+	}
+	v := view.Settings{
+		ReadAheadSeconds:   cfg.Control.ReadAhead.Seconds(),
+		Connections:        cfg.Media.Connections,
+		CacheMB:            cfg.Media.CacheMB,
+		ImageCacheMB:       cfg.Cache.SizeMB,
+		ProbeBudget:        cfg.Probes.Budget,
+		Redirect:           cfg.Upstream.Redirect,
+		Profile:            cmp.Or(cfg.Profile, "upstream"),
+		ResumeSeriesPoster: cfg.Personalization.ResumeSeriesPoster,
+		PinPrimary:         cfg.Pins.Primary,
+		PinMedia:           cfg.Pins.Media,
+		Providers:          []view.Provider{},
+		Inline:             len(cfg.Proxies),
+		Filtered:           filtered,
+	}
+	for _, name := range slices.Sorted(maps.Keys(cfg.Providers)) {
+		p := cfg.Providers[name]
+		pv := view.Provider{Name: name, Filter: p.Filter, ExcludeFilter: p.ExcludeFilter, Nodes: counts[name]}
+		for _, f := range filtered {
+			if f.Provider == name {
+				pv.Filtered++
+			}
+		}
+		v.Providers = append(v.Providers, pv)
+	}
+	return v
 }
 
 // named fills in what each session plays, where it is known.

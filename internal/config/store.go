@@ -20,6 +20,8 @@ type Store struct {
 	mu    sync.Mutex
 	mtime time.Time
 	subs  []func(*Config)
+
+	loaded, failed atomic.Pointer[time.Time]
 }
 
 func Open(path string) (*Store, error) {
@@ -30,6 +32,8 @@ func Open(path string) (*Store, error) {
 	}
 	s.cur.Store(c)
 	s.mtime = modTime(path)
+	now := time.Now()
+	s.loaded.Store(&now)
 	return s, nil
 }
 
@@ -41,6 +45,18 @@ func Static(c *Config) *Store {
 }
 
 func (s *Store) Load() *Config { return s.cur.Load() }
+
+// Loaded reports when the config in effect was loaded, and when a reload
+// last failed; zero for none.
+func (s *Store) Loaded() (loaded, failed time.Time) {
+	if t := s.loaded.Load(); t != nil {
+		loaded = *t
+	}
+	if t := s.failed.Load(); t != nil {
+		failed = *t
+	}
+	return loaded, failed
+}
 
 // OnChange registers f to run after every successful reload.
 func (s *Store) OnChange(f func(*Config)) {
@@ -80,8 +96,12 @@ func (s *Store) reload(force bool) {
 	next, err := Load(s.path)
 	if err != nil {
 		slog.Error("config reload failed; keeping the current config", "err", err)
+		now := time.Now()
+		s.failed.Store(&now)
 		return
 	}
+	now := time.Now()
+	s.loaded.Store(&now)
 	prev := s.cur.Swap(next)
 	if prev.Listen != next.Listen || prev.Upstream.URL != next.Upstream.URL || prev.Web.Listen != next.Web.Listen ||
 		prev.TLS != next.TLS || prev.DataDir != next.DataDir || !prev.DNS.equal(next.DNS) {

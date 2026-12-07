@@ -31,10 +31,14 @@ docker compose up -d                        # edit compose.yaml's OWNER first
 ```
 
 Point your Emby apps at `http://<host>:8096` instead of the server. The pane
-is on `http://<host>:9090`: what is playing, each session's last 10 minutes of
-read-ahead and rate with its switches and speed tests, the last day's sessions,
-and every node's estimates. It is read-only and never shows a secret; to
-change anything, edit the config, which reloads by itself.
+is on `http://<host>:9090`: what is playing, each session's file (what the
+cache holds, where the player is, the connections it uses) and its last 10
+minutes of buffer and rate with its switches, denials and speed tests; every
+node in the order Embolt picks it, with its health and any pause; the
+browsing node's failovers and the media cache; activity in plain sentences;
+and the settings in effect, with the nodes your filters leave out. It is
+read-only and never shows a secret; to change anything, edit the config,
+which reloads by itself.
 
 | Path | Purpose |
 | --- | --- |

@@ -1,6 +1,8 @@
 import { Link, createFileRoute } from '@tanstack/react-router'
 import { useLimits, useSession } from '#/api/client'
 import { ChartKey, SessionChart } from '#/components/chart'
+import { terms } from '#/components/copy'
+import { FileMap } from '#/components/filemap'
 import { Dot, Empty, EventList, NodeLink, Panel, PageHeader, State, Stat, Stats, Thumb, duration, itemTitle, length, mbps } from '#/components/ui'
 
 export const Route = createFileRoute('/_app/sessions/$key')({ component: SessionDetail })
@@ -9,10 +11,11 @@ function SessionDetail() {
   const { key } = Route.useParams()
   const { data: d } = useSession(key)
   const limits = useLimits()
-  if (d === null) return <Empty>Session not found</Empty>
+  if (d === null) return <Empty title="Session not found">It ended more than 24 hours ago, or Embolt restarted since.</Empty>
   if (!d) return null
   const s = d.session
   const name = s ? itemTitle(s) : { title: key }
+  const playing = s && !s.ended
 
   return (
     <div className="space-y-6">
@@ -45,22 +48,39 @@ function SessionDetail() {
           {s.ended ? (
             <Stat label="Length">{length(s)}</Stat>
           ) : (
-            <Stat label="Read-ahead">{s.aheadSeconds.toFixed(0)} s</Stat>
-          )}
-          {!s.ended && (
-            <Stat label="Fetched">
-              {s.fetchedMbps.toFixed(1)}
-              <span className="text-zinc-400"> / {mbps(s.bitrateMbps, 0)}</span>
+            <Stat label={terms.buffer.label} help={terms.buffer.help}>
+              {s.aheadSeconds.toFixed(0)} s
             </Stat>
           )}
-          <Stat label="Node" sub={s.nodeMbps > 0 ? `${mbps(s.nodeMbps, 0)} typical` : undefined}>
+          {playing && (
+            <Stat label={terms.download.label} help={terms.download.help} sub={`Needs ${mbps(s.bitrateMbps, 0)}`}>
+              {mbps(s.fetchedMbps)}
+            </Stat>
+          )}
+          <Stat
+            label={terms.streamingNode.label}
+            help={terms.streamingNode.help}
+            sub={s.nodeMbps > 0 ? `Usually ${mbps(s.nodeMbps, 0)}` : undefined}
+          >
             <NodeLink {...s.media} />
           </Stat>
-          <Stat label="Failovers">{s.failovers}</Stat>
-          <Stat label="Draining">
-            {s.lowSeconds >= 1 ? <span className="text-rose-600 dark:text-rose-400">{duration(s.lowSeconds)}</span> : '—'}
+          <Stat label={terms.failovers.label} help={terms.failovers.help}>
+            {s.failovers || <span className="text-zinc-400">None</span>}
+          </Stat>
+          <Stat label={terms.atRisk.label} help={terms.atRisk.help}>
+            {s.lowSeconds >= 1 ? <span className="text-rose-600 dark:text-rose-400">{duration(s.lowSeconds)}</span> : <span className="text-zinc-400">None</span>}
           </Stat>
         </Stats>
+      )}
+
+      {playing && d.files.length > 0 && (
+        <Panel title="File" help="What Embolt has downloaded of this video, and where the player is.">
+          <div className="space-y-6">
+            {d.files.map((f, i) => (
+              <FileMap key={i} file={f} bitrate={s.bitrateMbps} />
+            ))}
+          </div>
+        </Panel>
       )}
 
       {s && (
@@ -72,9 +92,13 @@ function SessionDetail() {
         </Panel>
       )}
 
-      <Panel title="Events" flush>
+      <Panel title="Activity" flush>
         <div className="border-t border-zinc-100 dark:border-zinc-800">
-          {d.events.length === 0 ? <Empty>No events</Empty> : <EventList events={d.events} hide={['session']} />}
+          {d.events.length === 0 ? (
+            <Empty title="No activity yet">Node switches, speed tests and connection changes show here.</Empty>
+          ) : (
+            <EventList events={d.events} hide={['session']} />
+          )}
         </div>
       </Panel>
     </div>

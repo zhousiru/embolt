@@ -65,6 +65,7 @@ type Playback struct {
 	// What the pane shows, as of the last step.
 	state   string        // starting, ok, risk or low
 	fetched float64       // Mbps read from upstream over the last step
+	conns   int           // upstream connections of the main read
 	low     time.Duration // behind with the read-ahead under the low mark
 	stepped time.Time
 	history []view.Point // the last historyLen steps
@@ -87,6 +88,7 @@ type Observation struct {
 	Full      bool          // the read-ahead filled since the last step
 	Fetched   float64       // Mbps read from upstream since the last step
 	Flowing   bool          // every region played was read from upstream past its ramp all step
+	Conns     int           // upstream connections of the main read, for the pane
 }
 
 // owe updates the session's deficit: the media its node fell short of the
@@ -258,11 +260,11 @@ func (p *Playback) record(o Observation, now time.Time) {
 	default:
 		p.state = "ok"
 	}
-	p.fetched, p.stepped = o.Fetched, now
+	p.fetched, p.conns, p.stepped = o.Fetched, o.Conns, now
 	if len(p.history) == historyLen {
 		p.history = slices.Delete(p.history, 0, 1)
 	}
-	p.history = append(p.history, view.Point{At: now, Ahead: p.ahead.Seconds(), Mbps: o.Fetched})
+	p.history = append(p.history, view.Point{At: now, Ahead: p.ahead.Seconds(), Mbps: o.Fetched, Conns: o.Conns})
 }
 
 // decide moves a session, or keeps it, and says why:

@@ -83,6 +83,7 @@ func (c *Controller) sessionView(p *Playback) view.Session {
 		BitrateMbps:  p.bitrate,
 		AheadSeconds: p.ahead.Seconds(),
 		FetchedMbps:  p.fetched,
+		Connections:  p.conns,
 		Failovers:    p.failovers,
 		Tests:        p.tests,
 		LowSeconds:   p.low.Seconds(),
@@ -97,7 +98,7 @@ func (c *Controller) sessionView(p *Playback) view.Session {
 // end keeps p for the pane once it is let go. Caller holds c.mu.
 func (c *Controller) end(p *Playback) {
 	v := c.sessionView(p)
-	v.State, v.Ended, v.Players, v.FetchedMbps = "ended", p.idle, 0, 0
+	v.State, v.Ended, v.Players, v.FetchedMbps, v.Connections = "ended", p.idle, 0, 0, 0
 	c.ended = append(c.ended, ended{view: v, history: p.history})
 	if len(c.ended) > maxEnded {
 		c.ended = slices.Delete(c.ended, 0, len(c.ended)-maxEnded)
@@ -132,20 +133,52 @@ func (c *Controller) Limits() view.Limits {
 	}
 }
 
-// Nodes lists every node: usable before open, measured before not, then by
-// rate.
+// Nodes lists every node in the order media picks them: usable before
+// open, then by health tier, then fastest first.
 func (c *Controller) Nodes() []view.Node {
 	roles := c.roles()
-	out := []view.Node{}
-	for _, n := range c.pool.All() {
-		out = append(out, c.nodeView(n, roles[n]))
+	now := time.Now()
+	type row struct {
+		v    view.Node
+		st   measure.State
+		tier int
 	}
-	slices.SortFunc(out, func(a, b view.Node) int {
+	rows := []row{}
+	for _, n := range c.pool.All() {
+		rows = append(rows, row{c.nodeView(n, roles[n]), c.stats.State(n), c.tier(n)})
+	}
+	slices.SortStableFunc(rows, func(a, b row) int {
 		return cmp.Or(
-			cmp.Compare(btoi(a.BreakerOpen), btoi(b.BreakerOpen)),
-			cmp.Compare(btoi(!a.RateMbps.Measured), btoi(!b.RateMbps.Measured)),
-			cmp.Compare(b.RateMbps.Mean, a.RateMbps.Mean),
-			cmp.Compare(a.RTTMs.Mean, b.RTTMs.Mean))
+			cmp.Compare(btoi(a.st.Open(now)), btoi(b.st.Open(now))),
+			cmp.Compare(a.tier, b.tier),
+			faster(a.st, b.st))
+	})
+	out := make([]view.Node, len(rows))
+	for i, r := range rows {
+		out[i] = r.v
+	}
+	return out
+}
+
+// NodeProviders lists each node's provider, "" for an inline proxy.
+func (c *Controller) NodeProviders() []string {
+	out := []string{}
+	for _, n := range c.pool.All() {
+		out = append(out, n.Provider)
+	}
+	return out
+}
+
+// Filtered lists the nodes providers' filters left out, by name.
+func (c *Controller) Filtered() []view.Filtered {
+	out := []view.Filtered{}
+	for prov, names := range c.pool.Filtered() {
+		for _, n := range names {
+			out = append(out, view.Filtered{Name: n, Provider: prov})
+		}
+	}
+	slices.SortFunc(out, func(a, b view.Filtered) int {
+		return cmp.Or(cmp.Compare(a.Provider, b.Provider), cmp.Compare(a.Name, b.Name))
 	})
 	return out
 }
@@ -162,7 +195,8 @@ func (c *Controller) Node(id string) (view.NodeDetail, bool) {
 			Kind:   string(s.Kind),
 			Mbps:   s.Mbps(),
 			TTFBMs: float64(s.TTFB) / float64(time.Millisecond),
-			Error:  errClass(s.Err),
+			Error:  sampleError(s),
+			Status: s.HTTPStatus,
 		})
 	}
 	return d, true
@@ -199,13 +233,46 @@ func (c *Controller) nodeView(n *nodes.Node, roles []string) view.Node {
 		RTTMs:       estimate(st.RTT),
 		RateMbps:    estimate(st.Rate),
 		Sampled:     st.Rate.At,
+		Health:      health(st.Health),
 		BreakerOpen: st.Open(now),
+		BackoffSecs: st.Backoff.Seconds(),
 		Roles:       append([]string{}, roles...),
 	}
 	if v.BreakerOpen {
 		v.OpenUntil = st.OpenUntil
 	}
+	if st.Health == measure.HealthDown {
+		for _, s := range slices.Backward(c.stats.Recent(n)) {
+			if s.Failed() {
+				v.Failure = sampleError(s)
+				break
+			}
+		}
+	}
 	return v
+}
+
+func health(h measure.Health) string {
+	switch h {
+	case measure.HealthUp:
+		return "up"
+	case measure.HealthDown:
+		return "down"
+	default:
+		return "untried"
+	}
+}
+
+// sampleError is a sample's error as its kind: a final 403 is a denial, and
+// another HTTP error is the server's, not the node's, so none.
+func sampleError(s measure.Sample) string {
+	switch {
+	case s.HTTPStatus == 403:
+		return "denied"
+	case s.HTTPStatus >= 400:
+		return ""
+	}
+	return errClass(s.Err)
 }
 
 func estimate(e measure.Estimate) view.Estimate {

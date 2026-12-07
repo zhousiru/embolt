@@ -1,13 +1,22 @@
 import type { Limits, Session } from '#/api/types.gen'
-import { Ago, Ahead, NodeLink, SessionName, State, Table, duration, length, td } from './ui'
-
-const quiet = <span className="text-zinc-400">—</span>
+import { terms } from './copy'
+import { Ago, Ahead, NodeLink, SessionName, State, Table, Term, duration, length, quiet, td } from './ui'
 
 /** Sessions playing, or ended ones with when they ended. */
 export function SessionTable({ sessions, limits }: { sessions: Session[]; limits: Limits }) {
   const ended = sessions.length > 0 && sessions.every((s) => s.ended)
   return (
-    <Table head={['Session', ended ? 'Ended' : 'State', 'Node', ...(ended ? [] : ['Read-ahead']), 'Length', 'Failovers', 'Draining']}>
+    <Table
+      head={[
+        'Session',
+        ended ? 'Ended' : 'Status',
+        <Term label={terms.streamingNode.label} help={terms.streamingNode.help} />,
+        ...(ended ? [] : [<Term label={terms.buffer.label} help={terms.buffer.help} />]),
+        'Length',
+        <Term label={terms.failovers.label} help={terms.failovers.help} />,
+        <Term label={terms.atRisk.label} help={terms.atRisk.help} />,
+      ]}
+    >
       {sessions.map((s) => (
         <tr key={`${s.key}-${s.ended ?? ''}`}>
           <td className={`${td} max-w-80`}>
@@ -16,7 +25,7 @@ export function SessionTable({ sessions, limits }: { sessions: Session[]; limits
           <td className={td}>
             {s.ended ? (
               <span className="text-zinc-500">
-                <Ago iso={s.ended} /> ago
+                <Ago iso={s.ended} />
               </span>
             ) : (
               <State state={s.state} />
@@ -24,6 +33,7 @@ export function SessionTable({ sessions, limits }: { sessions: Session[]; limits
           </td>
           <td className={td}>
             <NodeLink {...s.media} />
+            {s.connections > 1 && <span className="ml-1.5 text-xs text-violet-600 dark:text-violet-400">×{s.connections}</span>}
           </td>
           {!ended && (
             <td className={`${td} w-48`}>

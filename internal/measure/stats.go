@@ -32,6 +32,10 @@ const (
 	KindExplore Kind = "explore" // playback read through another node for a stretch
 )
 
+// Failed reports whether the sample counts against its node: a transport
+// fault or a denial, not another HTTP error.
+func (s Sample) Failed() bool { o := s.outcome(); return o == failure || o == rejected }
+
 // Sample is one measurement of a node's route to the Emby server.
 type Sample struct {
 	HTTPStatus int           `json:"http_status,omitempty"` // final HTTP response, when available
@@ -73,6 +77,8 @@ func (s Sample) Mbps() float64 {
 type State struct {
 	RTT, Rate Estimate
 	OpenUntil time.Time
+	Backoff   time.Duration // the breaker's last cooldown
+	Health    Health
 }
 
 func (s State) Open(now time.Time) bool { return now.Before(s.OpenUntil) }
@@ -171,7 +177,7 @@ func (s *Stats) State(n *nodes.Node) State {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e := s.entry(n)
-	return State{RTT: e.RTT, Rate: e.Rate, OpenUntil: e.breaker.until}
+	return State{RTT: e.RTT, Rate: e.Rate, OpenUntil: e.breaker.until, Backoff: e.breaker.backoff, Health: e.health}
 }
 
 // Open reports whether n's breaker is open.

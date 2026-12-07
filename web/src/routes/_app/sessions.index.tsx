@@ -12,11 +12,19 @@ function Sessions() {
 
   return (
     <div className="space-y-6">
-      <Panel title="Playing" flush>
-        {sessions.length === 0 ? <Empty>Nothing playing</Empty> : <SessionTable sessions={sessions} limits={limits} />}
+      <Panel title="Playing now" flush>
+        {sessions.length === 0 ? (
+          <Empty title="Nothing playing">Sessions show here when a player starts a video through Embolt.</Empty>
+        ) : (
+          <SessionTable sessions={sessions} limits={limits} />
+        )}
       </Panel>
       <Panel title="Last 24 hours" flush>
-        {recent.length === 0 ? <Empty>No sessions ended today</Empty> : <SessionTable sessions={recent} limits={limits} />}
+        {recent.length === 0 ? (
+          <Empty title="No sessions yet">Sessions show here for 24 hours after they end.</Empty>
+        ) : (
+          <SessionTable sessions={recent} limits={limits} />
+        )}
       </Panel>
     </div>
   )

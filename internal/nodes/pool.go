@@ -28,7 +28,9 @@ type Pool struct {
 	dir  string // last good subscription bodies
 	snap atomic.Pointer[snapshot]
 
-	sets    map[string][]*Node // by provider, "" for inline proxies; owned by Run
+	sets    map[string][]*Node  // by provider, "" for inline proxies; owned by Run
+	dropped map[string][]string // names each provider's filters left out; owned by Run
+	left    atomic.Pointer[map[string][]string]
 	updated chan struct{}
 	reload  chan struct{}
 }
@@ -43,6 +45,7 @@ func NewPool(cfg *config.Store) *Pool {
 		cfg:     cfg,
 		dir:     filepath.Join(cfg.Load().DataDir, "providers"),
 		sets:    map[string][]*Node{},
+		dropped: map[string][]string{},
 		updated: make(chan struct{}, 1),
 		reload:  make(chan struct{}, 1),
 	}
@@ -69,6 +72,15 @@ func (p *Pool) Find(ref string) *Node {
 		if n.Name == ref {
 			return n
 		}
+	}
+	return nil
+}
+
+// Filtered lists, by provider, the names its filter or exclude-filter left
+// out at its last refresh.
+func (p *Pool) Filtered() map[string][]string {
+	if m := p.left.Load(); m != nil {
+		return *m
 	}
 	return nil
 }
@@ -117,7 +129,16 @@ func (p *Pool) refreshDue(ctx context.Context, due map[string]time.Time) time.Ti
 			slog.Error("subscription refresh failed; keeping the last good list", "provider", name, "err", err)
 			continue
 		}
-		changed = p.replace(name, p.build(name, mappings, prov.Keep)) || changed
+		var left []string
+		keep := func(n string) bool {
+			if prov.Keep(n) {
+				return true
+			}
+			left = append(left, n)
+			return false
+		}
+		changed = p.replace(name, p.build(name, mappings, keep)) || changed
+		p.dropped[name] = left
 	}
 	for name := range p.sets {
 		if _, ok := cfg.Providers[name]; !ok && name != "" {
@@ -125,6 +146,13 @@ func (p *Pool) refreshDue(ctx context.Context, due map[string]time.Time) time.Ti
 			delete(due, name)
 		}
 	}
+	for name := range p.dropped {
+		if _, ok := cfg.Providers[name]; !ok {
+			delete(p.dropped, name)
+		}
+	}
+	left := maps.Clone(p.dropped)
+	p.left.Store(&left)
 	if changed {
 		notify(p.updated)
 	}

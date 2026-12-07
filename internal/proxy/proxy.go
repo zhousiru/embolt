@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zhousiru/embolt/internal/cache"
@@ -30,17 +31,18 @@ import (
 const remotePrefix = "/_embolt/"
 
 type Server struct {
-	cfg     *config.Store
-	base    *url.URL
-	origins []string // spellings of the upstream origin, for stripping
-	ctrl    *control.Controller
-	stats   *measure.Stats
-	cache   *cache.Cache
-	profile *profile.Store // used with profile: local
-	catalog *catalog
-	ra      *readAhead
-	links   links
-	rp      *httputil.ReverseProxy
+	cfg      *config.Store
+	base     *url.URL
+	origins  []string // spellings of the upstream origin, for stripping
+	ctrl     *control.Controller
+	stats    *measure.Stats
+	cache    *cache.Cache
+	profile  *profile.Store // used with profile: local
+	catalog  *catalog
+	ra       *readAhead
+	links    links
+	answered struct{ held, upstream atomic.Int64 } // ranged media requests, for the pane
+	rp       *httputil.ReverseProxy
 }
 
 func New(cfg *config.Store, ctrl *control.Controller, stats *measure.Stats, c *cache.Cache, p *profile.Store) *Server {
@@ -404,6 +406,7 @@ type links struct {
 	mu    sync.Mutex
 	m     map[string]link // by node ID and media URL, and by media URL alone
 	bound int             // fresh links another exit was refused
+	seen  bool            // a redirect link was ever cached
 }
 
 type link struct {
@@ -445,6 +448,7 @@ func (l *links) put(n *nodes.Node, raw string, u *url.URL) {
 		clear(l.m)
 	}
 	now := time.Now()
+	l.seen = true
 	lk := link{u, n.ID, now, now.Add(linkTTL)}
 	l.m[n.ID+" "+raw] = lk
 	l.m[raw] = lk

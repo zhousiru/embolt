@@ -2,15 +2,21 @@ import { useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import { Link } from '@tanstack/react-router'
 import type { Estimate, Event, Item, Limits, Session } from '#/api/types.gen'
+import { describe, duration, healthStates, roles, sessionStates } from './copy'
+import type { Tone } from './copy'
+
+export { duration } from './copy'
 
 export function Panel({
   title,
   aside,
+  help,
   flush,
   children,
 }: {
   title?: ReactNode
   aside?: ReactNode
+  help?: ReactNode
   flush?: boolean
   children: ReactNode
 }) {
@@ -18,8 +24,11 @@ export function Panel({
     <section className="overflow-hidden rounded-xl bg-white ring-1 ring-zinc-200/80 dark:bg-zinc-900 dark:ring-zinc-800">
       {title && (
         <header className="flex min-h-12 items-center justify-between gap-4 px-5 py-2">
-          <h2 className="text-sm font-semibold">{title}</h2>
-          {aside && <div className="text-sm text-zinc-500">{aside}</div>}
+          <div className="min-w-0 py-1">
+            <h2 className="text-sm font-semibold">{title}</h2>
+            {help && <p className="mt-0.5 text-xs text-zinc-500">{help}</p>}
+          </div>
+          {aside && <div className="shrink-0 text-sm text-zinc-500">{aside}</div>}
         </header>
       )}
       <div className={flush ? undefined : 'px-5 pb-5'}>{children}</div>
@@ -36,17 +45,29 @@ export function Stats({ children }: { children: ReactNode }) {
   )
 }
 
-export function Stat({ label, children, sub }: { label: string; children: ReactNode; sub?: ReactNode }) {
+/** A label that explains itself on hover. */
+export function Term({ label, help }: { label: string; help?: string }) {
+  if (!help) return <>{label}</>
+  return (
+    <span title={help} className="cursor-help underline decoration-zinc-300 decoration-dotted underline-offset-2 dark:decoration-zinc-600">
+      {label}
+    </span>
+  )
+}
+
+export function Stat({ label, help, children, sub }: { label: string; help?: string; children: ReactNode; sub?: ReactNode }) {
   return (
     <div className="min-w-0 flex-1 basis-40 border-t border-l border-zinc-200/80 px-5 py-4 dark:border-zinc-800">
-      <div className="text-xs font-medium text-zinc-500">{label}</div>
+      <div className="text-xs font-medium text-zinc-500">
+        <Term label={label} help={help} />
+      </div>
       <div className="mt-1.5 truncate text-lg font-semibold tabular-nums">{children}</div>
       {sub && <div className="mt-1 truncate text-xs text-zinc-500">{sub}</div>}
     </div>
   )
 }
 
-const tones = {
+const tones: Record<Tone, string> = {
   neutral: 'bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300',
   accent: 'bg-sky-50 text-sky-700 dark:bg-sky-400/10 dark:text-sky-300',
   good: 'bg-emerald-50 text-emerald-700 dark:bg-emerald-400/10 dark:text-emerald-300',
@@ -54,38 +75,63 @@ const tones = {
   bad: 'bg-rose-50 text-rose-700 dark:bg-rose-400/10 dark:text-rose-300',
 }
 
-export function Badge({ tone = 'neutral', title, children }: { tone?: keyof typeof tones; title?: string; children: ReactNode }) {
+export const toneText: Record<Tone, string> = {
+  neutral: 'text-zinc-500',
+  accent: 'text-sky-600 dark:text-sky-400',
+  good: 'text-emerald-600 dark:text-emerald-400',
+  warn: 'text-amber-600 dark:text-amber-400',
+  bad: 'text-rose-600 dark:text-rose-400',
+}
+
+const toneDot: Record<Tone, string> = {
+  neutral: 'bg-zinc-300 dark:bg-zinc-600',
+  accent: 'bg-sky-500',
+  good: 'bg-emerald-500',
+  warn: 'bg-amber-500',
+  bad: 'bg-rose-500',
+}
+
+export function Badge({ tone = 'neutral', title, children }: { tone?: Tone; title?: string; children: ReactNode }) {
   return (
-    <span title={title} className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-xs font-medium tabular-nums ${tones[tone]}`}>
+    <span title={title} className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-xs font-medium whitespace-nowrap tabular-nums ${tones[tone]}`}>
       {children}
     </span>
   )
 }
 
-export const Role = ({ role }: { role: string }) => <Badge tone="accent">{role}</Badge>
-
-const states: Record<string, { label: string; tone: keyof typeof tones; title: string }> = {
-  starting: { label: 'Starting', tone: 'accent', title: 'Opening its stream' },
-  ok: { label: 'Smooth', tone: 'good', title: 'Its node delivers the bitrate, or the read-ahead holds' },
-  risk: { label: 'Behind', tone: 'warn', title: 'Its node has fallen 3 s of media short of the bitrate while the read-ahead was thin' },
-  low: { label: 'Draining', tone: 'bad', title: 'Behind with the read-ahead under the low mark: the player is on its own buffer' },
-  idle: { label: 'Idle', tone: 'neutral', title: 'No stream open' },
-  ended: { label: 'Ended', tone: 'neutral', title: '' },
+export function Role({ role }: { role: string }) {
+  const r = roles[role] ?? { label: role, help: '' }
+  return (
+    <Badge tone="accent" title={r.help || undefined}>
+      {r.label}
+    </Badge>
+  )
 }
 
 /** A session's state as of its last step. */
 export function State({ state }: { state: string }) {
-  const st = states[state] ?? { label: state, tone: 'neutral', title: '' }
+  const st = sessionStates[state] ?? { label: state, tone: 'neutral' as const, help: '' }
   return (
-    <Badge tone={st.tone} title={st.title || undefined}>
+    <Badge tone={st.tone} title={st.help || undefined}>
       {st.label}
+    </Badge>
+  )
+}
+
+/** A node's health; a paused node shows as paused, whatever its last request did. */
+export function Health({ health, paused }: { health: string; paused?: boolean }) {
+  if (paused) return <Badge tone="bad" title="Embolt won’t use this node until its pause ends">Paused</Badge>
+  const h = healthStates[health] ?? healthStates.untried
+  return (
+    <Badge tone={h.tone} title={h.help}>
+      {h.label}
     </Badge>
   )
 }
 
 /** An estimate as its moving average. */
 export function Range({ e, unit, digits = 0 }: { e: Estimate; unit: string; digits?: number }) {
-  if (!e.measured) return <span className="text-zinc-400 dark:text-zinc-600">—</span>
+  if (!e.measured) return <span className="text-zinc-400 dark:text-zinc-600">Not measured</span>
   return (
     <span className="tabular-nums">
       {e.mean.toFixed(digits)}
@@ -96,7 +142,7 @@ export function Range({ e, unit, digits = 0 }: { e: Estimate; unit: string; digi
 
 /** A rate's moving average, drawn on a scale shared by its column. */
 export function RateBar({ e, scale }: { e: Estimate; scale: number }) {
-  if (!e.measured) return <span className="text-zinc-400 dark:text-zinc-600">—</span>
+  if (!e.measured) return <span className="text-zinc-400 dark:text-zinc-600">Not measured</span>
   return (
     <div className="flex items-center gap-3">
       <span className="w-20 shrink-0 tabular-nums">
@@ -110,7 +156,16 @@ export function RateBar({ e, scale }: { e: Estimate; scale: number }) {
   )
 }
 
-/** Seconds of read-ahead against its length, with the low mark; red while the session is behind. */
+/** A value against its limit, as a bar. */
+export function Meter({ value, max, tone = 'accent' }: { value: number; max: number; tone?: Tone }) {
+  return (
+    <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800">
+      <div className={`h-full rounded-full ${toneDot[tone]}`} style={{ width: `${max > 0 ? Math.min(value / max, 1) * 100 : 0}%` }} />
+    </div>
+  )
+}
+
+/** Seconds buffered against the buffer's length, with the low-buffer mark; red while the session is behind. */
 export function Ahead({ seconds, behind, limits }: { seconds: number; behind: boolean; limits: Limits }) {
   const max = limits.readAheadSeconds
   const low = limits.lowMarkSeconds
@@ -123,7 +178,7 @@ export function Ahead({ seconds, behind, limits }: { seconds: number; behind: bo
         />
         <div className="absolute inset-y-0 w-px bg-zinc-400/70" style={{ left: `${(low / max) * 100}%` }} />
       </div>
-      <span className="w-8 shrink-0 text-right text-xs tabular-nums text-zinc-500">{seconds.toFixed(0)}s</span>
+      <span className="w-8 shrink-0 text-right text-xs tabular-nums text-zinc-500">{seconds.toFixed(0)} s</span>
     </div>
   )
 }
@@ -149,42 +204,47 @@ export function Table({ head, children }: { head: ReactNode[]; children: ReactNo
 
 export const td = 'whitespace-nowrap px-5 py-3 align-middle'
 
-const levelDot: Record<string, string> = {
-  WARN: 'bg-amber-500',
-  ERROR: 'bg-rose-500',
-}
-
-/** Events newest first; attrs named in hide are left out. */
+/** Events newest first, as sentences; the log's own fields fold away under each. */
 export function EventList({ events, hide = [] }: { events: Event[]; hide?: string[] }) {
   return (
     <ol className="divide-y divide-zinc-100 text-sm dark:divide-zinc-800">
-      {events.map((e, i) => (
-        <li key={`${e.time}-${i}`} className="flex gap-4 px-5 py-3">
-          <time className="w-16 shrink-0 pt-px text-xs tabular-nums text-zinc-500" dateTime={e.time} title={new Date(e.time).toLocaleString()}>
-            {new Date(e.time).toLocaleTimeString([], { hour12: false })}
-          </time>
-          <span className={`mt-1.5 size-1.5 shrink-0 rounded-full ${levelDot[e.level] ?? 'bg-zinc-300 dark:bg-zinc-600'}`} />
-          <div className="min-w-0">
-            <div className="font-medium">{e.message}</div>
-            <div className="mt-1 flex flex-wrap gap-1.5">
-              {Object.entries(e.attrs)
-                .filter(([k]) => !hide.includes(k))
-                .map(([k, v]) => (
-                  <span key={k} className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[11px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
-                    <span className="text-zinc-400 dark:text-zinc-500">{k}</span>{' '}
-                    {k === 'session' ? (
-                      <Link to="/sessions/$key" params={{ key: v }} className="hover:underline">
-                        {v}
+      {events.map((e, i) => {
+        const d = describe(e)
+        const attrs = Object.entries(e.attrs).filter(([k]) => !hide.includes(k))
+        return (
+          <li key={`${e.time}-${i}`} className="flex gap-4 px-5 py-3">
+            <time className="w-16 shrink-0 pt-px text-xs tabular-nums text-zinc-500" dateTime={e.time} title={new Date(e.time).toLocaleString()}>
+              {clock(e.time)}
+            </time>
+            <span className={`mt-1.5 size-1.5 shrink-0 rounded-full ${toneDot[d.tone]}`} />
+            <div className="min-w-0 flex-1">
+              <div>{d.text}</div>
+              {attrs.length > 0 && (
+                <details className="group mt-0.5">
+                  <summary className="flex list-none gap-3 text-xs text-zinc-400 select-none">
+                    {e.attrs.session && !hide.includes('session') && (
+                      <Link to="/sessions/$key" params={{ key: e.attrs.session }} className="text-zinc-500 hover:underline">
+                        View session
                       </Link>
-                    ) : (
-                      v
                     )}
-                  </span>
-                ))}
+                    <span className="cursor-pointer hover:text-zinc-600 dark:hover:text-zinc-300">
+                      <span className="group-open:hidden">Show details</span>
+                      <span className="hidden group-open:inline">Hide details</span>
+                    </span>
+                  </summary>
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    {attrs.map(([k, v]) => (
+                      <span key={k} className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[11px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
+                        <span className="text-zinc-400 dark:text-zinc-500">{k}</span> {v}
+                      </span>
+                    ))}
+                  </div>
+                </details>
+              )}
             </div>
-          </div>
-        </li>
-      ))}
+          </li>
+        )
+      })}
     </ol>
   )
 }
@@ -262,8 +322,28 @@ export function PageHeader({ back, title, meta, media }: { back?: ReactNode; tit
   )
 }
 
-export function Empty({ children }: { children: ReactNode }) {
-  return <p className="px-5 py-10 text-center text-sm text-zinc-400 dark:text-zinc-500">{children}</p>
+/** An empty state: what will show here, and when. */
+export function Empty({ title, children }: { title?: string; children?: ReactNode }) {
+  return (
+    <div className="px-5 py-10 text-center">
+      {title && <p className="text-sm font-medium text-zinc-700 dark:text-zinc-300">{title}</p>}
+      {children && <p className={`text-sm text-zinc-400 dark:text-zinc-500 ${title ? 'mt-1' : ''}`}>{children}</p>}
+    </div>
+  )
+}
+
+/** A notice across the page: what happened, and what to do. */
+export function Banner({ tone, title, children }: { tone: 'warn' | 'bad' | 'accent'; title: string; children?: ReactNode }) {
+  const ring = { warn: 'ring-amber-200 dark:ring-amber-400/30', bad: 'ring-rose-200 dark:ring-rose-400/30', accent: 'ring-sky-200 dark:ring-sky-400/30' }[tone]
+  return (
+    <div className={`flex gap-3 rounded-xl px-5 py-3.5 text-sm ring-1 ${tones[tone]} ${ring}`}>
+      <span className={`mt-1.5 size-1.5 shrink-0 rounded-full ${toneDot[tone]}`} />
+      <div>
+        <p className="font-medium">{title}</p>
+        {children && <p className="mt-0.5 opacity-80">{children}</p>}
+      </div>
+    </div>
+  )
 }
 
 /** A separator drawn, not typed, so it never lands in a selection or a copy. */
@@ -271,29 +351,28 @@ export const Dot = () => (
   <span aria-hidden className="mx-1.5 inline-block size-[3px] shrink-0 rounded-full bg-current align-middle opacity-40" />
 )
 
+export const quiet = <span className="text-zinc-400 dark:text-zinc-600">—</span>
 
 export const mbps = (x: number, digits = 1) => `${x.toFixed(digits)} Mbps`
-
-/** A span of seconds, rounded to what matters: 42 s, 38 min, 1 h 52 min. */
-export function duration(seconds: number) {
-  const s = Math.round(seconds)
-  if (s < 60) return `${s} s`
-  const m = Math.round(s / 60)
-  if (m < 60) return `${m} min`
-  return m % 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m / 60} h`
-}
 
 /** How long a session has run, or ran. */
 export const length = (s: Session) => duration(((s.ended ? Date.parse(s.ended) : Date.now()) - Date.parse(s.started)) / 1000)
 
-export const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { hour12: false })
+export const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
 
 const ago = (iso: string, now: number) => {
   const s = Math.max(0, Math.round((now - Date.parse(iso)) / 1000))
-  if (s < 60) return `${s}s`
-  if (s < 3600) return `${Math.round(s / 60)}m`
-  if (s < 86400) return `${Math.round(s / 3600)}h`
-  return `${Math.round(s / 86400)}d`
+  if (s < 10) return 'Just now'
+  if (s < 60) return `${s} s ago`
+  if (s < 3600) return `${Math.round(s / 60)} min ago`
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`
+  const d = Math.round(s / 86400)
+  return `${d} day${d === 1 ? '' : 's'} ago`
+}
+
+const until = (iso: string, now: number) => {
+  const s = Math.max(0, Math.round((Date.parse(iso) - now) / 1000))
+  return s < 60 ? `${s} s` : duration(s)
 }
 
 // One shared one-second clock: streams send only on change, so relative
@@ -309,8 +388,17 @@ function onTick(f: () => void) {
   }
 }
 
-/** Time since iso, kept current. */
+export const useNow = (fallback: number) =>
+  useSyncExternalStore(onTick, () => Math.floor(Date.now() / 1000) * 1000, () => fallback)
+
+/** Time since iso, kept current: "3 min ago". */
 export function Ago({ iso }: { iso: string }) {
-  const now = useSyncExternalStore(onTick, () => Math.floor(Date.now() / 1000) * 1000, () => Date.parse(iso))
+  const now = useNow(Date.parse(iso))
   return <span title={new Date(iso).toLocaleString()}>{ago(iso, now)}</span>
+}
+
+/** Time left until iso, kept current: "2 min". */
+export function Left({ iso }: { iso: string }) {
+  const now = useNow(Date.parse(iso))
+  return <span title={`Until ${new Date(iso).toLocaleString()}`}>{until(iso, now)}</span>
 }

@@ -21,6 +21,22 @@ export interface Status {
   sessions: Session[]; // playing, oldest first
   recent: Session[]; // ended within a day, newest first
   limits: Limits;
+  store: Store;
+  links: string; // redirect links: none seen, shared or bound
+  reloaded?: string; // the config last loaded
+  reloadError?: string; // the last reload that failed, if after Reloaded
+}
+/**
+ * Store is the media store: bytes held in memory and on disk, and how
+ * ranged media requests were answered since start.
+ */
+export interface Store {
+  memoryBytes: number /* int64 */;
+  memoryLimit: number /* int64 */;
+  diskBytes: number /* int64 */;
+  diskLimit: number /* int64 */; // 0 without a disk cache
+  held: number /* int64 */; // requests answered from held bytes
+  upstream: number /* int64 */; // requests that asked upstream first
 }
 /**
  * Limits are the control settings the pane draws against.
@@ -45,6 +61,7 @@ export interface Session {
   aheadSeconds: number /* float64 */; // media in Embolt's read-ahead
   fetchedMbps: number /* float64 */; // read from upstream over the last step
   nodeMbps: number /* float64 */; // the media node's average rate, 0 if not measured
+  connections: number /* int */; // upstream connections of its main read
   failovers: number /* int */;
   tests: number /* int */;
   lowSeconds: number /* float64 */; // behind with the read-ahead under the low mark
@@ -74,6 +91,40 @@ export interface SessionDetail {
   session?: Session;
   history: Point[]; // oldest first, up to 10 min
   events: Event[];
+  files: File[]; // files it reads, while it plays
+}
+/**
+ * File is one media file a session reads: what the store holds of it, and
+ * where players read it.
+ */
+export interface File {
+  size: number /* int64 */; // bytes, -1 until upstream answers
+  spans: Span[];
+  regions: Region[];
+  test?: Range; // the stretch a speed test reads
+  connections: number /* int */;
+  noStripeUntil?: string; // striping did not help on its node
+}
+/**
+ * Span is a run of held bytes, in memory or only on disk.
+ */
+export interface Span {
+  from: number /* int64 */;
+  to: number /* int64 */; // exclusive
+  disk: boolean;
+}
+export interface Range {
+  from: number /* int64 */;
+  to: number /* int64 */; // exclusive
+}
+/**
+ * Region is where a player reads: the furthest byte handed to it and how far
+ * the bytes held run past it.
+ */
+export interface Region {
+  at: number /* int64 */;
+  ahead: number /* int64 */; // the end of the held run from At
+  playing: boolean;
 }
 /**
  * Point is one step of a session.
@@ -82,6 +133,7 @@ export interface Point {
   at: string;
   ahead: number /* float64 */; // s of read-ahead
   mbps: number /* float64 */; // fetched
+  conns: number /* int */; // upstream connections of the main read
 }
 /**
  * Estimate is a moving average of a node's measurements.
@@ -98,9 +150,45 @@ export interface Node {
   rttMs: Estimate;
   rateMbps: Estimate;
   sampled?: string; // its last rate sample
+  health: string; // up, untried or down: how its latest attempt ended
+  failure?: string; // while down: denied, timeout, refused, reset, eof, tls or error
   breakerOpen: boolean;
   openUntil?: string;
+  backoffSeconds: number /* float64 */; // the breaker's last cooldown, 30 s doubling to 10 min
   roles: string[]; // primary, media, pinned
+}
+/**
+ * Filtered is a node a provider's filter or exclude-filter left out.
+ */
+export interface Filtered {
+  name: string;
+  provider: string;
+}
+/**
+ * Settings are the settings in effect, without any secret: no URL, path or
+ * credential.
+ */
+export interface Settings {
+  readAheadSeconds: number /* float64 */;
+  connections: number /* int */;
+  cacheMB: number /* int64 */;
+  imageCacheMB: number /* int64 */;
+  probeBudget: number /* float64 */;
+  redirect: string; // follow or pass
+  profile: string; // upstream or local
+  resumeSeriesPoster: boolean;
+  pinPrimary: string;
+  pinMedia: string;
+  providers: Provider[];
+  inline: number /* int */; // inline proxies
+  filtered: Filtered[];
+}
+export interface Provider {
+  name: string;
+  filter: string;
+  excludeFilter: string;
+  nodes: number /* int */;
+  filtered: number /* int */;
 }
 export interface NodeDetail extends Node {
   samples: Sample[];
@@ -110,6 +198,7 @@ export interface Sample {
   kind: string;
   mbps: number /* float64 */;
   ttfbMs: number /* float64 */;
+  status?: number /* int */; // final HTTP status, when known
   error: string;
 }
 export interface Event {
