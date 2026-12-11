@@ -389,6 +389,18 @@ func (f *file) claimed(pos int64, skip *worker, urgent bool) (int64, bool) {
 	return 0, false
 }
 
+// yield cuts short, at pos, the stretch of a worker fetching for another head
+// that is further than joinReach from pos. A job may run to the file's end,
+// so without this a seek past it would wait on a worker that will not come:
+// it stops reading, to let the seek go first.
+func (f *file) yield(h *head, pos int64, skip *worker) {
+	for w := range f.workers {
+		if w != skip && w.h != h && pos < w.end && pos-w.off > joinReach {
+			w.end = pos
+		}
+	}
+}
+
 // nextClaim returns the first byte after pos that another worker claims, or
 // an explore test, unless the head is urgent.
 func (f *file) nextClaim(pos, limit int64, skip *worker, urgent bool) int64 {
@@ -436,6 +448,9 @@ func (f *file) nextJob(skip *worker) (job, bool) {
 			}
 			g := c.gapAt(pos)
 			urgent := h.short()
+			if urgent {
+				f.yield(h, g, skip)
+			}
 			if e, ok := f.claimed(g, skip, urgent); ok {
 				pos = max(pos+1, e)
 				continue
@@ -464,11 +479,24 @@ func (f *file) allowed(now time.Time) int {
 	return n
 }
 
+// busy is how many workers other than skip count against allowed. One whose
+// head is not being played reads nothing, and only waits for its player to
+// return: it must not keep a seek from opening its own.
+func (f *file) busy(now time.Time, skip *worker) int {
+	n := 0
+	for w := range f.workers {
+		if w != skip && (w.h == nil || w.h.playing(now)) {
+			n++
+		}
+	}
+	return n
+}
+
 // schedule starts workers for what needs fetching, within what the file
 // may run.
 func (f *file) schedule() {
 	now := time.Now()
-	for len(f.workers) < f.allowed(now) {
+	for f.busy(now, nil) < f.allowed(now) {
 		j, ok := f.nextJob(nil)
 		if !ok {
 			return

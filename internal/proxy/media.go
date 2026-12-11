@@ -163,7 +163,8 @@ func (w *worker) run(resp *http.Response) {
 		}
 		if err == nil || errors.Is(err, errPaused) {
 			ra.mu.Lock()
-			j, ok := job{}, len(w.f.workers) <= w.f.allowed(time.Now())
+			now := time.Now()
+			j, ok := job{}, w.f.busy(now, w) < w.f.allowed(now)
 			if ok {
 				j, ok = w.f.nextJob(w)
 			}

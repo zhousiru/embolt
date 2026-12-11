@@ -163,7 +163,8 @@ session and player that reads that file. A seek opens a new *region* and
 keeps the old one: a seek back reads what is held without asking upstream,
 and a region a player returns to resumes where its bytes run out. Up to
 four regions per file read at once, the one being played first; a fresh
-seek takes priority until it holds 8 MiB. A region nobody reads for 30 s
+seek opens its own connection at once, even into a stretch another region
+was to fetch later, and takes priority until it holds 8 MiB. A region nobody reads for 30 s
 closes; its bytes stay.
 
 **Memory, then disk.** Memory holds up to 512 MiB of all files together.

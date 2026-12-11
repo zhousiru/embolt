@@ -169,6 +169,63 @@ func TestSeekBackIsHeld(t *testing.T) {
 	}
 }
 
+// TestJumpsDoNotWait: a player opens a file as most do, reading its header,
+// then its index at the end, then where it resumes, and later seeks. The
+// first read runs to the file's end, yet every jump is fetched at once,
+// whether or not the player keeps its earlier connections open, and after a
+// pause long enough that the earlier region no longer counts as played.
+func TestJumpsDoNotWait(t *testing.T) {
+	file := randomFile(200 << 20)
+	const soon = 5 * time.Second // well under pauseLimit
+	for _, keep := range []bool{false, true} {
+		t.Run(fmt.Sprintf("keep=%v", keep), func(t *testing.T) {
+			upstream, _ := mediaUpstream(t, file)
+			px := newTestProxy(t, upstream.URL, "control: {read_ahead: 5s}") // a 25 MB window at 40 Mbps
+			for _, at := range []int{0, 195 << 20, 100 << 20} {
+				start := time.Now()
+				resp := openMedia(t, px.URL, fmt.Sprintf("bytes=%d-", at), "tv")
+				defer resp.Body.Close()
+				got := make([]byte, 1<<20)
+				if _, err := io.ReadFull(resp.Body, got); err != nil || !bytes.Equal(got, file[at:at+len(got)]) {
+					t.Fatalf("read at %d: wrong bytes (%v)", at, err)
+				}
+				if d := time.Since(start); d > soon {
+					t.Errorf("the jump to %d waited %v", at, d)
+				}
+				if !keep {
+					resp.Body.Close()
+				}
+			}
+		})
+	}
+	t.Run("after a pause", func(t *testing.T) {
+		upstream, _ := mediaUpstream(t, file)
+		px := newTestProxy(t, upstream.URL, "control: {read_ahead: 5s}")
+		s := px.Config.Handler.(*Server)
+		jump(t, px.URL, "tv", file, 0, 1<<20)
+		deadline := time.Now().Add(soon)
+		for gone := false; !gone; time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("the player's first connection never closed")
+			}
+			s.ra.mu.Lock()
+			for _, f := range s.ra.files {
+				for _, h := range f.heads {
+					if gone = len(h.readers) == 0; gone {
+						h.recentAt = h.recentAt.Add(-2 * revisit)
+					}
+				}
+			}
+			s.ra.mu.Unlock()
+		}
+		start := time.Now()
+		jump(t, px.URL, "tv", file, 100<<20, 1<<20)
+		if d := time.Since(start); d > soon {
+			t.Errorf("the seek waited %v", d)
+		}
+	})
+}
+
 // TestHeldAfterRestart: a disk cache outlives the process. A new run serves
 // what an earlier one fetched, to the same credential, without asking
 // upstream.
