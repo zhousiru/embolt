@@ -1,5 +1,5 @@
 import { useCallback, useSyncExternalStore } from 'react'
-import type { Event, Limits, Node, NodeDetail, SessionDetail, Settings, Status } from './types.gen'
+import type { Event, Limits, Node, NodeDetail, Profile, SessionDetail, Settings, Status } from './types.gen'
 
 /** A resource's latest snapshot: undefined until the first lands, null once the server says it is gone. */
 export interface Snapshot<T> {
@@ -78,6 +78,7 @@ export const useNode = (id: string) => usePoll<NodeDetail>(`nodes/${encodeURICom
 export const useSession = (key: string) => usePoll<SessionDetail>(`sessions/${encodeURIComponent(key)}`)
 export const useEvents = () => usePoll<Event[]>('events')
 export const useSettings = () => usePoll<Settings>('settings')
+export const useProfile = () => usePoll<Profile>('profile')
 
 const defaultLimits: Limits = { lowMarkSeconds: 10, readAheadSeconds: 60 }
 

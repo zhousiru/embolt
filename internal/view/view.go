@@ -200,3 +200,45 @@ type Event struct {
 	Message string            `json:"message"`
 	Attrs   map[string]string `json:"attrs"`
 }
+
+// Profile is the local profile: the entries it keeps, and those whose items
+// the server's IDs no longer reach.
+type Profile struct {
+	Local         bool          `json:"local"` // profile: local
+	Entries       int           `json:"entries"`
+	Named         int           `json:"named"`   // entries Embolt can find again by identity
+	Unbound       []UnboundItem `json:"unbound"` // most recently played first
+	ServerChanged time.Time     `json:"serverChanged,omitzero"`
+	LostConfigs   int           `json:"lostConfigs"` // user settings set aside when the server changed
+	Running       bool          `json:"running"`     // an upkeep run is under way
+	Run           *ProfileRun   `json:"run,omitempty"`
+}
+
+// UnboundItem is an entry whose item the server no longer has under its ID,
+// kept until Embolt finds the item again.
+type UnboundItem struct {
+	Type       string    `json:"type"`
+	Name       string    `json:"name"`
+	SeriesName string    `json:"seriesName,omitempty"`
+	Season     *int      `json:"season,omitempty"`
+	Episode    *int      `json:"episode,omitempty"`
+	Year       int       `json:"year,omitempty"`
+	LastPlayed time.Time `json:"lastPlayed,omitzero"`
+	Played     bool      `json:"played"`
+	Resume     bool      `json:"resume"`
+	Favorite   bool      `json:"favorite"`
+	Why        string    `json:"why"`            // why the last search did not find it
+	Tried      time.Time `json:"tried,omitzero"` // zero until searched for
+}
+
+// ProfileRun is the last upkeep run that had work: entries checked against
+// the server, unbound, and found again.
+type ProfileRun struct {
+	Started    time.Time `json:"started"`
+	Finished   time.Time `json:"finished"`
+	Checked    int       `json:"checked"`
+	Unbound    int       `json:"unbound"`
+	Rebound    int       `json:"rebound"`
+	Unresolved int       `json:"unresolved"`
+	Error      string    `json:"error,omitempty"`
+}

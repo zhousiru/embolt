@@ -42,7 +42,9 @@ proxy-providers:
 # profile: upstream         # "local": progress, played, favorites, likes and
 #                           # preferences stay in data_dir/profile.json, so people
 #                           # sharing one account each keep their own. Marks are
-#                           # never sent; playback reports are, unchanged.
+#                           # never sent; playback reports are, unchanged. Entries
+#                           # keep each item's identity and follow it to new IDs
+#                           # when the server changes (README: Local profile).
 
 # personalization:          # requires profile: local; defaults to off
 #   resume_series_poster: false # missing episode images in Continue Watching use the series poster

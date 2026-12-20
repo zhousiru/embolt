@@ -207,3 +207,48 @@ export interface Event {
   message: string;
   attrs: { [key: string]: string};
 }
+/**
+ * Profile is the local profile: the entries it keeps, and those whose items
+ * the server's IDs no longer reach.
+ */
+export interface Profile {
+  local: boolean; // profile: local
+  entries: number /* int */;
+  named: number /* int */; // entries Embolt can find again by identity
+  unbound: UnboundItem[]; // most recently played first
+  serverChanged?: string;
+  lostConfigs: number /* int */; // user settings set aside when the server changed
+  running: boolean; // an upkeep run is under way
+  run?: ProfileRun;
+}
+/**
+ * UnboundItem is an entry whose item the server no longer has under its ID,
+ * kept until Embolt finds the item again.
+ */
+export interface UnboundItem {
+  type: string;
+  name: string;
+  seriesName?: string;
+  season?: number /* int */;
+  episode?: number /* int */;
+  year?: number /* int */;
+  lastPlayed?: string;
+  played: boolean;
+  resume: boolean;
+  favorite: boolean;
+  why: string; // why the last search did not find it
+  tried?: string; // zero until searched for
+}
+/**
+ * ProfileRun is the last upkeep run that had work: entries checked against
+ * the server, unbound, and found again.
+ */
+export interface ProfileRun {
+  started: string;
+  finished: string;
+  checked: number /* int */;
+  unbound: number /* int */;
+  rebound: number /* int */;
+  unresolved: number /* int */;
+  error?: string;
+}

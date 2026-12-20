@@ -9,6 +9,7 @@ const pages = [
   { to: '/nodes', label: 'Nodes' },
   { to: '/sessions', label: 'Sessions' },
   { to: '/events', label: 'Activity' },
+  { to: '/profile', label: 'History' },
   { to: '/settings', label: 'Settings' },
 ] as const
 

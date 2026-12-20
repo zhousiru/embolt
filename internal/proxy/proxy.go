@@ -42,6 +42,7 @@ type Server struct {
 	ra       *readAhead
 	links    links
 	answered struct{ held, upstream atomic.Int64 } // ranged media requests, for the pane
+	upkeep   upkeep                                // of the local profile
 	rp       *httputil.ReverseProxy
 }
 
@@ -90,8 +91,11 @@ type routeKey struct{}
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.ctrl.Touch()
-	if s.local() && s.serveProfile(w, r) {
-		return
+	if s.local() {
+		s.tend(r)
+		if s.serveProfile(w, r) {
+			return
+		}
 	}
 	r = s.resumePosterRequest(r)
 	rt := &route{lane: s.classify(r), target: s.base}
@@ -202,6 +206,8 @@ func (s *Server) modifyResponse(resp *http.Response) error {
 		return s.itemDetails(resp)
 	case rt.lane == laneHLS && strings.HasSuffix(strings.ToLower(path), ".m3u8"):
 		return s.rewriteBody(resp)
+	case s.overlays(rt) && resp.Request.Method == http.MethodGet && reSystemInfo.MatchString(path):
+		return s.systemInfo(resp)
 	}
 	return nil
 }

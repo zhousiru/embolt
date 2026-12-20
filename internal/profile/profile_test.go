@@ -1,6 +1,7 @@
 package profile
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -116,3 +117,5 @@ func TestOrderAndPersistence(t *testing.T) {
 }
 
 func ptr(n int64) *int64 { return &n }
+
+func writeFile(path, s string) error { return os.WriteFile(path, []byte(s), 0o600) }

@@ -128,6 +128,9 @@ func (s *Server) continuations(r *http.Request, q url.Values, mode continuationM
 					prefix = "/emby"
 				}
 				v, err := s.get(r, prefix+"/Shows/"+url.PathEscape(id)+"/Episodes", query)
+				if notFound(err) { // the series left the server; upkeep unbinds its episodes
+					return
+				}
 				if err != nil {
 					errs[j] = err
 					return

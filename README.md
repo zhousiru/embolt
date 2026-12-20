@@ -36,6 +36,7 @@ cache holds, where the player is, the connections it uses) and its last 10
 minutes of buffer and rate with its switches, denials and speed tests; every
 node in the order Embolt picks it, with its health and any pause; the
 browsing node's failovers and the media cache; activity in plain sentences;
+with a local profile, the watch history entries the server no longer has;
 and the settings in effect, with the nodes your filters leave out. It is
 read-only and never shows a secret; to change anything, edit the config,
 which reloads by itself.
@@ -43,9 +44,45 @@ which reloads by itself.
 | Path | Purpose |
 | --- | --- |
 | `/config/config.yaml` | config, mounted read-only |
-| `/data` | node estimates, image cache, last good subscriptions |
+| `/data` | node estimates, image cache, last good subscriptions, local profile |
 | `:8096` (`:8920` with TLS) | Emby-compatible ingress |
 | `:9090` | pane, `/api/v1/*`, `/metrics`, `/healthz` |
+
+## Local profile
+
+With `profile: local`, watch progress, played marks, favorites, likes and
+preferences stay in `data_dir/profile.json`, so people sharing one server
+account each keep their own. Marks are never sent; playback reports are,
+unchanged.
+
+Entries are keyed by the server's item IDs, which only that server
+understands. So each entry also keeps the item's identity, learned from what
+the server sends: its name and year, its TMDB, IMDb and TVDB IDs, and for an
+episode its series, season and episode numbers and runtime. The series and
+season an entry names are kept with it.
+
+The profile also records the server's ID, read from its system info. With a
+player's credentials, borrowed from one of its requests for as long as the
+run lasts and never kept, Embolt checks in the background, a request every
+200 ms:
+
+1. every entry's ID once a day, and every entry at once when the server's ID
+   changes. An entry the server answers 404 for on its own becomes *unbound*:
+   it leaves Continue Watching, Next Up and the other lists, and keeps its
+   user data and identity;
+2. each unbound entry, by identity: by provider IDs first; then an episode by
+   its series' episodes, matching season and episode numbers; a season by
+   number; anything else by name and year. A known runtime must agree with
+   one of the item's versions, within 2% or 30 s. Exactly one candidate
+   rebinds the entry to its new ID, merged with any entry made there since;
+   none, or several, leaves it unbound with the reason, searched for again
+   every 6 hours.
+
+A user configuration saved before a server change goes to the next user a
+player signs in as, when it was the only one. Display preferences stay as they
+are. The pane's History page lists the unbound entries and the last check.
+Entries kept before this, without an identity, gain one at their first check;
+one the server no longer has by then stays unbound: nothing identifies it.
 
 ## Continue Watching posters
 
@@ -248,6 +285,9 @@ shows the strategy at work:
 | `pinged` | each ping round | nodes, how many answered |
 | `breaker open` | a node faults 3 times or returns a final 403 | until when |
 | `playback ended` | a session ends | node, failovers, tests, minutes |
+| `profile server changed` | the server's ID differs from the profile's | every entry is checked at once |
+| `profile entry rebound` | an unbound entry is found again | the item, its old and new ID |
+| `profile upkeep` | a check of the local profile had work | entries confirmed, unbound, found again, not found |
 
 ```sh
 docker compose logs embolt | grep -E 'msg="?(move|switched|explore)'

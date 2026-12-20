@@ -2,6 +2,11 @@
 // points, played marks, favorites, likes and preferences. Several Embolt
 // deployments can then share one server account and still each keep their
 // own history.
+//
+// Entries are keyed by the server's item IDs, which only that server
+// understands, so each entry also keeps the item's identity: names, numbers
+// and provider IDs that hold on any server. When the server changes, or an
+// item leaves it, its entries become unbound; see rebind.go.
 package profile
 
 import (
@@ -9,6 +14,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"maps"
@@ -32,6 +38,8 @@ const (
 
 	metaCap   = 50000
 	saveEvery = 10 * time.Second
+
+	fileVersion = 2
 )
 
 // Entry is one item's user data, plus what is known about the item.
@@ -46,13 +54,16 @@ type Entry struct {
 	Meta
 }
 
-// Meta is what an item's DTO says about it that its user data depends on.
+// Meta is what an item's DTO says about it: what its user data depends on,
+// and what identifies it beyond the server's IDs.
 type Meta struct {
 	Type    string `json:"type,omitempty"`
 	Folder  bool   `json:"folder,omitempty"`
 	Runtime int64  `json:"runtime,omitempty"` // ticks
-	Series  string `json:"series,omitempty"`
-	Season  string `json:"season,omitempty"`
+	Series  string `json:"series,omitempty"`  // the server's ID of its series
+	Season  string `json:"season,omitempty"`  // the server's ID of its season
+	Identity
+	Checked time.Time `json:"checked,omitzero"` // last found on the server under its ID
 }
 
 // resumable reports whether the item keeps a resume point: music does not.
@@ -62,13 +73,22 @@ func (e *Entry) empty() bool {
 	return e.LastPlayed.IsZero() && !e.Hidden && e.Position == 0 && !e.Played && e.PlayCount == 0 && !e.Favorite && e.Likes == nil
 }
 
-// merge fills m's unknown fields from o.
+// merge takes o's known fields over m's.
 func (m *Meta) merge(o Meta) {
 	m.Type = cmp.Or(o.Type, m.Type)
 	m.Folder = m.Folder || o.Folder
 	m.Runtime = cmp.Or(o.Runtime, m.Runtime)
 	m.Series = cmp.Or(o.Series, m.Series)
 	m.Season = cmp.Or(o.Season, m.Season)
+	m.Identity.merge(o.Identity)
+	if o.Checked.After(m.Checked) {
+		m.Checked = o.Checked
+	}
+}
+
+func (m Meta) equal(o Meta) bool {
+	return m.Type == o.Type && m.Folder == o.Folder && m.Runtime == o.Runtime && m.Series == o.Series &&
+		m.Season == o.Season && m.Identity.equal(o.Identity) && m.Checked.Equal(o.Checked)
 }
 
 // Store holds the profile and saves it to one JSON file.
@@ -76,24 +96,43 @@ type Store struct {
 	path string
 
 	mu      sync.Mutex
+	server  string            // the server whose IDs key items, parents and configs
 	items   map[string]*Entry // by item ID; only entries with user data
+	parents map[string]Meta   // series and seasons that entries name, without entries of their own
 	meta    map[string]Meta   // learned from DTOs, for items without an entry yet
 	prefs   map[string]json.RawMessage
 	configs map[string]json.RawMessage
+	lost    lost // what no longer matches the server, until rebound
 	dirty   bool
 }
 
+// lost holds what the server's IDs no longer name, by the IDs it had.
+type lost struct {
+	items   map[string]*Unbound
+	parents map[string]Meta
+	configs map[string]json.RawMessage
+	changed time.Time // when the server last changed
+}
+
 type file struct {
-	Items   map[string]*Entry          `json:"items"`
-	Prefs   map[string]json.RawMessage `json:"prefs,omitempty"`   // display preferences by ID and client
-	Configs map[string]json.RawMessage `json:"configs,omitempty"` // user configuration by user ID
+	Version        int                        `json:"version"`
+	Server         string                     `json:"server,omitempty"`
+	ServerChanged  time.Time                  `json:"serverChanged,omitzero"`
+	Items          map[string]*Entry          `json:"items"`
+	Parents        map[string]Meta            `json:"parents,omitempty"`
+	Prefs          map[string]json.RawMessage `json:"prefs,omitempty"`   // display preferences by ID and client
+	Configs        map[string]json.RawMessage `json:"configs,omitempty"` // user configuration by user ID
+	Unbound        map[string]*Unbound        `json:"unbound,omitempty"`
+	UnboundParents map[string]Meta            `json:"unboundParents,omitempty"`
+	UnboundConfigs map[string]json.RawMessage `json:"unboundConfigs,omitempty"`
 }
 
 // Open loads the profile at path; a missing file is an empty profile.
 // An empty path keeps it in memory only.
 func Open(path string) (*Store, error) {
-	s := &Store{path: path, items: map[string]*Entry{}, meta: map[string]Meta{},
-		prefs: map[string]json.RawMessage{}, configs: map[string]json.RawMessage{}}
+	s := &Store{path: path, items: map[string]*Entry{}, parents: map[string]Meta{}, meta: map[string]Meta{},
+		prefs: map[string]json.RawMessage{}, configs: map[string]json.RawMessage{},
+		lost: lost{items: map[string]*Unbound{}, parents: map[string]Meta{}, configs: map[string]json.RawMessage{}}}
 	if path == "" {
 		return s, nil
 	}
@@ -108,15 +147,17 @@ func Open(path string) (*Store, error) {
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return nil, err
 	}
-	if f.Items != nil {
-		s.items = f.Items
+	if f.Version > fileVersion {
+		return nil, fmt.Errorf("%s: version %d is newer than this Embolt reads (%d)", path, f.Version, fileVersion)
 	}
-	if f.Prefs != nil {
-		s.prefs = f.Prefs
-	}
-	if f.Configs != nil {
-		s.configs = f.Configs
-	}
+	s.server, s.lost.changed = f.Server, f.ServerChanged
+	maps.Copy(s.items, f.Items)
+	maps.Copy(s.parents, f.Parents)
+	maps.Copy(s.prefs, f.Prefs)
+	maps.Copy(s.configs, f.Configs)
+	maps.Copy(s.lost.items, f.Unbound)
+	maps.Copy(s.lost.parents, f.UnboundParents)
+	maps.Copy(s.lost.configs, f.UnboundConfigs)
 	return s, nil
 }
 
@@ -146,7 +187,12 @@ func (s *Store) Save() error {
 		s.mu.Unlock()
 		return nil
 	}
-	raw, err := json.Marshal(file{Items: s.items, Prefs: s.prefs, Configs: s.configs})
+	s.tidy()
+	raw, err := json.Marshal(file{
+		Version: fileVersion, Server: s.server, ServerChanged: s.lost.changed,
+		Items: s.items, Parents: s.parents, Prefs: s.prefs, Configs: s.configs,
+		Unbound: s.lost.items, UnboundParents: s.lost.parents, UnboundConfigs: s.lost.configs,
+	})
 	s.dirty = false
 	s.mu.Unlock()
 	defer func() {
@@ -171,10 +217,21 @@ func (s *Store) Save() error {
 func (s *Store) Learn(id string, m Meta) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.learn(id, m)
+}
+
+func (s *Store) learn(id string, m Meta) {
 	if e, ok := s.items[id]; ok {
 		before := e.Meta
 		e.Meta.merge(m)
-		s.dirty = s.dirty || e.Meta != before
+		s.dirty = s.dirty || !e.Meta.equal(before)
+		return
+	}
+	if p, ok := s.parents[id]; ok {
+		before := p
+		p.merge(m)
+		s.parents[id] = p
+		s.dirty = s.dirty || !p.equal(before)
 		return
 	}
 	old := s.meta[id]
@@ -196,6 +253,9 @@ func (s *Store) get(id string) Entry {
 	if e, ok := s.items[id]; ok {
 		return *e
 	}
+	if p, ok := s.parents[id]; ok {
+		return Entry{Meta: p}
+	}
 	return Entry{Meta: s.meta[id]}
 }
 
@@ -209,14 +269,74 @@ func (s *Store) Update(id string, f func(*Entry)) Entry {
 func (s *Store) update(id string, f func(*Entry)) Entry {
 	e := s.get(id)
 	f(&e)
-	if e.empty() {
-		s.meta[id] = e.Meta
-		delete(s.items, id)
-	} else {
+	_, had := s.items[id]
+	switch {
+	case !e.empty():
 		s.items[id] = &e
+		delete(s.parents, id)
+		if !had {
+			s.keepParents(e.Meta)
+		}
+	case had && s.named(id):
+		delete(s.items, id)
+		s.parents[id] = e.Meta
+	default:
+		delete(s.items, id)
+		s.meta[id] = e.Meta
 	}
 	s.dirty = true
 	return e
+}
+
+// keepParents keeps what is known of the series and season an entry names,
+// so the entry can be identified on another server.
+func (s *Store) keepParents(m Meta) {
+	for _, p := range []string{m.Series, m.Season} {
+		if _, ok := s.items[p]; p == "" || ok {
+			continue
+		}
+		if _, ok := s.parents[p]; !ok {
+			s.parents[p] = s.meta[p]
+		}
+	}
+}
+
+// named reports whether an entry names id as its series or season.
+func (s *Store) named(id string) bool {
+	for _, e := range s.items {
+		if e.Series == id || e.Season == id {
+			return true
+		}
+	}
+	return false
+}
+
+// tidy keeps parents exactly the series and seasons that entries name and
+// that have no entries of their own, and drops what unbound entries no
+// longer name.
+func (s *Store) tidy() {
+	keep := map[string]bool{}
+	for _, e := range s.items {
+		for _, p := range []string{e.Series, e.Season} {
+			if _, ok := s.items[p]; p != "" && !ok {
+				keep[p] = true
+				if _, ok := s.parents[p]; !ok {
+					s.parents[p] = s.meta[p]
+				}
+			}
+		}
+	}
+	for id, m := range s.parents {
+		if !keep[id] {
+			delete(s.parents, id)
+			s.meta[id] = m
+		}
+	}
+	keep = map[string]bool{}
+	for _, u := range s.lost.items {
+		keep[u.Series], keep[u.Season] = true, true
+	}
+	maps.DeleteFunc(s.lost.parents, func(id string, _ Meta) bool { return !keep[id] })
 }
 
 // Started records that playback began: every start counts as a play.

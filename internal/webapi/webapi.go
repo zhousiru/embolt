@@ -30,8 +30,14 @@ type Deps struct {
 	UI      fs.FS // nil in -tags noui builds
 	Version string
 	Started time.Time
-	Items   Items // nil leaves sessions unnamed
-	Media   Media // nil shows no store
+	Items   Items   // nil leaves sessions unnamed
+	Media   Media   // nil shows no store
+	Profile Profile // nil shows no local profile
+}
+
+// Profile shows the local profile.
+type Profile interface {
+	Profile() view.Profile
 }
 
 // Media shows the media store.
@@ -132,6 +138,13 @@ func New(d Deps) http.Handler {
 			return
 		}
 		d.Items.ServeImage(w, r, r.PathValue("id"))
+	})
+	mux.HandleFunc("GET /api/v1/profile", func(w http.ResponseWriter, r *http.Request) {
+		if d.Profile == nil {
+			reply(w, view.Profile{Unbound: []view.UnboundItem{}})
+			return
+		}
+		reply(w, d.Profile.Profile())
 	})
 	mux.HandleFunc("GET /api/v1/events", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, d.Journal.Events())

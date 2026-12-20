@@ -484,13 +484,8 @@ func (s *Server) overlay(v any) bool {
 			break
 		}
 		id = itemID(id)
-		if typ, ok := v["Type"].(string); ok {
-			m := profile.Meta{Type: typ, Series: itemID(str(v["SeriesId"])), Season: itemID(str(v["SeasonId"]))}
-			m.Folder, _ = v["IsFolder"].(bool)
-			if t := ticks(str(v["RunTimeTicks"])); t != nil {
-				m.Runtime = *t
-			}
-			s.profile.Learn(id, m)
+		if typ, ok := v["Type"].(string); ok && !mediaSourceTypes[typ] {
+			s.profile.Learn(id, metaOf(v))
 		}
 		if old, ok := v["UserData"].(map[string]any); ok {
 			v["UserData"] = userData(id, s.profile.Get(id), old)
@@ -502,6 +497,64 @@ func (s *Server) overlay(v any) bool {
 		}
 	}
 	return changed
+}
+
+// mediaSourceTypes are the Types of a media source, which often shares its
+// item's ID but names a file, not the item.
+var mediaSourceTypes = map[string]bool{"Default": true, "Grouping": true, "Placeholder": true}
+
+// metaOf is what an item's DTO says about it, its identity included.
+func metaOf(v map[string]any) profile.Meta {
+	m := profile.Meta{
+		Type:   str(v["Type"]),
+		Series: itemID(str(v["SeriesId"])),
+		Season: itemID(str(v["SeasonId"])),
+		Identity: profile.Identity{
+			Name:       str(v["Name"]),
+			SeriesName: str(v["SeriesName"]),
+			IDs:        providerIDs(v["ProviderIds"]),
+		},
+	}
+	m.Folder, _ = v["IsFolder"].(bool)
+	if t := ticks(str(v["RunTimeTicks"])); t != nil {
+		m.Runtime = *t
+	}
+	if y := number(v["ProductionYear"]); y != nil {
+		m.Year = *y
+	}
+	switch m.Type {
+	case "Episode":
+		m.SeasonNo, m.EpisodeNo = number(v["ParentIndexNumber"]), number(v["IndexNumber"])
+	case "Season":
+		m.SeasonNo = number(v["IndexNumber"])
+	}
+	return m
+}
+
+// providerIDs reads a DTO's ProviderIds, whose keys servers spell in any case.
+func providerIDs(v any) profile.Providers {
+	var p profile.Providers
+	m, _ := v.(map[string]any)
+	for k, id := range m {
+		switch strings.ToLower(k) {
+		case "tmdb":
+			p.Tmdb = str(id)
+		case "imdb":
+			p.Imdb = str(id)
+		case "tvdb":
+			p.Tvdb = str(id)
+		}
+	}
+	return p
+}
+
+// number is a JSON integer, or nil.
+func number(v any) *int {
+	n, err := strconv.Atoi(str(v))
+	if err != nil {
+		return nil
+	}
+	return &n
 }
 
 // userData is an entry as Emby's UserItemDataDto, keeping the server's own

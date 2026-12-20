@@ -188,6 +188,19 @@ export function describe(e: Event): { text: string; category: Category; tone: To
       return { text: 'Settings reloaded. Some changes apply after a restart.', category: 'system', tone }
     case 'config reload failed; keeping the current config':
       return { text: 'Couldn’t reload settings. The previous settings are still in use.', category: 'system', tone }
+    case 'profile upkeep': {
+      const parts = [`${a.checked} confirmed`]
+      if (a.unbound !== '0') parts.push(`${a.unbound} no longer on the server`)
+      if (a.rebound !== '0') parts.push(`${a.rebound} found again`)
+      if (a.unresolved !== '0') parts.push(`${a.unresolved} not found`)
+      return { text: `Checked watch history against the server: ${parts.join(', ')}`, category: 'system', tone: a.unresolved !== '0' ? 'warn' : tone }
+    }
+    case 'profile upkeep failed':
+      return { text: `Couldn’t check watch history against the server: ${a.err}`, category: 'system', tone: 'warn' }
+    case 'profile entry rebound':
+      return { text: `Found ${a.item} again under its new ID`, category: 'system', tone: 'good' }
+    case 'profile server changed; checking every entry':
+      return { text: 'Your server changed. Checking every watch history entry against it.', category: 'system', tone: 'warn' }
     case 'embolt started':
       return { text: `Embolt ${a.version} started`, category: 'system', tone }
   }
