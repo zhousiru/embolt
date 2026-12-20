@@ -145,19 +145,31 @@ delivering under the bitrate drains the player. Every 2 s, each session:
 4. else stays.
 
 No answer within 8 s, no byte for 4 s, or a connection error fails over at
-once to the fastest other node. Static media requests also fail over on a
-final HTTP 403, after resolving an expired cached link again. Opening or
-resuming a stream tries at most three distinct nodes; denied nodes enter
-an immediate circuit-breaker cooldown (30 s, doubling up to 10 min).
-Request outcomes are evaluated once, after cached-link refresh and redirects:
-403 opens the breaker immediately; other HTTP errors do not mark a node healthy.
-Successes during cooldown cannot reset it; after expiry a success resets the
-backoff and a fault reopens it. This also applies to background exploration
-and health probes. A successful resume preserves the byte offset and validates the file before appending data. If no exit succeeds,
-the initial denial is relayed or the existing stream ends early. HTTP 401,
-404, 410, 416 and 429 do not trigger this failover; 5xx responses retry once
-on the same node after two seconds. Transcoded/HLS routes retain their
-existing transport-error failover behavior. The primary is the node quickest to deliver
+once to the fastest other node; opening or resuming a stream tries at most
+three distinct nodes. A successful resume preserves the byte offset and
+validates the file before appending data.
+
+A final HTTP 403, judged after an expired cached link is resolved again,
+may refuse the node's exit IP or the request itself: an expired stream
+ticket, a revoked session, an endpoint the user may not call. Only another
+node tells them apart, so every lane follows one rule: **a 403 counts
+against a node only once another node is allowed the same request.** A
+media open, resume or passthrough, a browsing request and an HLS segment
+refused on one node are sent once more on another. Allowed there, each
+refusing node is denied: its breaker opens at once (30 s, doubling up to
+10 min), and a refused primary gives way. Refused there too, the server
+refuses the request: no node is blamed, the player gets the 403, a resumed
+stream's held bytes stop answering its players so their next request gets
+the 403 too, and for 2 minutes the same request tries one node only. A
+ping refused counts only when another node's ping in the round was
+answered; an explored stretch refused pauses exploration for an hour and
+blames no node. Successes during a cooldown cannot reset it; after expiry
+a success resets the backoff and a fault reopens it. Other HTTP errors
+neither fail over nor mark a node healthy: 401, 404, 410, 416 and 429
+reach the player; 5xx responses retry once on the same node after two
+seconds. HLS segments also fail over once on a transport error.
+
+The primary is the node quickest to deliver
 a page of browsing, four round trips and 3 MB, and gives way only to a node
 100 ms quicker, while nothing plays. A control request that fails in transport
 (connect, TLS handshake, dropped connection) moves the primary to the next
@@ -283,7 +295,8 @@ shows the strategy at work:
 | `primary switched` | the primary changes | burst times of both |
 | `control request failed over` | a control request is sent again on another node | path, both nodes, the error |
 | `pinged` | each ping round | nodes, how many answered |
-| `breaker open` | a node faults 3 times or returns a final 403 | until when |
+| `breaker open` | a node faults 3 times, or returns a final 403 another node is allowed past | until when |
+| `request refused by the server` | a request is refused on two nodes, or again on one within 2 min | session, phase (start, resume, passthrough, control, hls), the nodes |
 | `playback ended` | a session ends | node, failovers, tests, minutes |
 | `profile server changed` | the server's ID differs from the profile's | every entry is checked at once |
 | `profile entry rebound` | an unbound entry is found again | the item, its old and new ID |

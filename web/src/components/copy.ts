@@ -141,6 +141,12 @@ export function describe(e: Event): { text: string; category: Category; tone: To
         return { text: 'Back to 1 connection: a second didn’t speed up this node', category: 'playback', tone }
       if (a.why) return { text: `Down to ${a.connections} connection${a.connections === '1' ? '' : 's'}: the buffer is full`, category: 'playback', tone }
       return { text: `Opened ${a.connections} connections to catch up with the bitrate`, category: 'playback', tone: 'accent' }
+    case 'request refused by the server':
+      return {
+        text: `Your server refused the request itself on ${a.nodes}, so no node is blamed${a.phase === 'resume' || a.phase === 'start' ? '. The player has to start playback again.' : ''}`,
+        category: a.session ? 'playback' : 'browsing',
+        tone: 'warn',
+      }
     case 'media request forbidden':
       return { text: `Your server denied ${a.node} access to the video`, category: 'playback', tone: 'bad' }
     case 'stream ended early; the player will re-request':

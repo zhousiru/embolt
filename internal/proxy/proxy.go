@@ -43,6 +43,7 @@ type Server struct {
 	links    links
 	answered struct{ held, upstream atomic.Int64 } // ranged media requests, for the pane
 	upkeep   upkeep                                // of the local profile
+	refused  refusals                              // requests refused whatever the node
 	rp       *httputil.ReverseProxy
 }
 
@@ -270,6 +271,9 @@ func (t routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	rt := routeOf(req)
 	resp, err := t.s.send(rt.node, req, rt.lane == laneControl)
 	switch {
+	case err == nil && resp.StatusCode == http.StatusForbidden && req.Context().Err() == nil &&
+		(rt.lane == laneControl || rt.play != nil):
+		return t.s.confirmDenial(req, rt, resp)
 	case err == nil || req.Context().Err() != nil:
 	case rt.play != nil:
 		if alt := rt.play.Failover(rt.node); alt != nil {
@@ -387,7 +391,8 @@ func retry5xx(ctx context.Context, do func() (*http.Response, error)) (*http.Res
 }
 
 // observe records one complete attempt. Receiving an HTTP response is not
-// success: denials trip the breaker, other HTTP errors leave it unchanged.
+// success: a 403 is left to the caller to judge (deny.go), other HTTP errors
+// leave the node's record unchanged.
 func (s *Server) observe(ctx context.Context, n *nodes.Node, resp *http.Response, err error) {
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 		return
@@ -395,8 +400,6 @@ func (s *Server) observe(ctx context.Context, n *nodes.Node, resp *http.Response
 	switch {
 	case err != nil:
 		s.stats.Record(n, measure.Sample{Kind: measure.KindPassive, Err: measure.Redact(err)})
-	case resp != nil && resp.StatusCode == http.StatusForbidden:
-		s.stats.Record(n, measure.Sample{Kind: measure.KindPassive, HTTPStatus: resp.StatusCode, Err: "upstream answered 403 Forbidden"})
 	case resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 400:
 		s.stats.Healthy(n)
 	}

@@ -372,6 +372,15 @@ func (c *content) freeMem(i int64, b *block) {
 // authorize records that upstream served this version to a credential.
 func (c *content) authorize(cred string) { c.auth[cred] = time.Now(); c.dirty = true }
 
+// deauthorize withdraws every credential's right to the held bytes: the
+// server refused the request they were served on.
+func (c *content) deauthorize() {
+	if len(c.auth) > 0 {
+		clear(c.auth)
+		c.dirty = true
+	}
+}
+
 // authorized reports whether held bytes may answer a request with cred.
 func (c *content) authorized(cred string) bool {
 	at, ok := c.auth[cred]

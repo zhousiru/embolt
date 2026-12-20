@@ -1125,8 +1125,8 @@ func (s *Server) outbound(r *http.Request, target *url.URL) *http.Request {
 
 // passThrough sends a request Embolt cannot answer from the store to
 // upstream as it is, on the session's media node, and relays the answer. A
-// node that cannot connect or returns a final 403 is failed over, at most
-// maxAttempts tries on distinct nodes in all.
+// node that cannot connect is failed over, at most maxAttempts tries on
+// distinct nodes in all; a final 403, once (deny.go).
 func (s *Server) passThrough(w http.ResponseWriter, req *http.Request, key string, mbps float64) {
 	play, err := s.ctrl.Play(key, mbps)
 	if err != nil {
@@ -1138,6 +1138,9 @@ func (s *Server) passThrough(w http.ResponseWriter, req *http.Request, key strin
 	ctx := req.Context()
 	n := play.Node()
 	var tried []*nodes.Node
+	var d denials
+	rk := requestKey(req)
+	refused := s.refused.has(rk)
 	for attempt := range maxAttempts {
 		if n == nil {
 			break
@@ -1148,11 +1151,16 @@ func (s *Server) passThrough(w http.ResponseWriter, req *http.Request, key strin
 		if err == nil {
 			if resp.StatusCode == http.StatusForbidden && ctx.Err() == nil {
 				s.forbidden(play.Key(), n, "passthrough")
-				if next := play.Failover(tried...); next != nil && attempt+1 < maxAttempts {
+				if d.add(n) || refused {
+					s.refusedOn(&d, rk, play.Key(), "passthrough")
+				} else if next := play.Failover(tried...); next != nil && attempt+1 < maxAttempts {
 					resp.Body.Close()
 					n = next
 					continue
 				}
+			} else if resp.StatusCode < 400 {
+				s.allowed(&d, n)
+				s.refused.forget(rk)
 			}
 			relay(w, resp)
 			return

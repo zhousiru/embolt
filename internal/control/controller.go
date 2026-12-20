@@ -9,6 +9,7 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
+	"net/http"
 	"net/url"
 	"slices"
 	"sync"
@@ -161,6 +162,14 @@ func (c *Controller) PrimaryFailed(failed ...*nodes.Node) *nodes.Node {
 	return alt
 }
 
+// Spare is the node control traffic would take if not, every node given,
+// failed: for sending one request again. It moves no traffic.
+func (c *Controller) Spare(not ...*nodes.Node) *nodes.Node {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.pickPrimary(func(n *nodes.Node) bool { return !slices.Contains(not, n) })
+}
+
 // pickPrimary is the quickest of the healthiest usable nodes that pass keep.
 func (c *Controller) pickPrimary(keep func(*nodes.Node) bool) *nodes.Node {
 	return c.quickest(c.healthiest(c.usable(keep)))
@@ -224,11 +233,16 @@ func (c *Controller) reconsiderPrimary() {
 	}
 }
 
+// pingAll pings every node. A 403 counts against a node only when another
+// node's ping in the round was answered: else the server refuses the ping,
+// not the nodes.
 func (c *Controller) pingAll(ctx context.Context) {
 	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
 	start := time.Now()
 	var ok atomic.Int32
+	var mu sync.Mutex
+	denied := map[*nodes.Node]measure.Sample{}
 	all := c.pool.All()
 	for _, n := range all {
 		wg.Go(func() {
@@ -236,7 +250,14 @@ func (c *Controller) pingAll(ctx context.Context) {
 			defer func() { <-sem }()
 			ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
-			if s, err := measure.Ping(ctx, n, c.base); err == nil {
+			s, err := measure.Ping(ctx, n, c.base)
+			switch {
+			case err != nil:
+			case s.HTTPStatus == http.StatusForbidden:
+				mu.Lock()
+				denied[n] = s
+				mu.Unlock()
+			default:
 				c.stats.Record(n, s)
 				if s.Err == "" {
 					ok.Add(1)
@@ -245,6 +266,11 @@ func (c *Controller) pingAll(ctx context.Context) {
 		})
 	}
 	wg.Wait()
+	if ok.Load() > 0 {
+		for n, s := range denied {
+			c.stats.Record(n, s)
+		}
+	}
 	c.pinged.Store(time.Now().UnixNano())
 	slog.Info("pinged", "nodes", len(all), "ok", ok.Load(), "took_s", round1(time.Since(start).Seconds()))
 	c.reconsiderPrimary()

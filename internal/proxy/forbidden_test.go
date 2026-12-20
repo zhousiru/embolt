@@ -84,8 +84,9 @@ func TestForbiddenFailoverPreservesStream(t *testing.T) {
 	}
 }
 
-// Denials are bounded even with more nodes available; other client errors
-// retain their original response instead of cycling through exits.
+// A 403 is tried on one other node, and with both refusing no node is
+// blamed; other client errors retain their original response instead of
+// cycling through exits.
 func TestMediaHTTPErrorPolicy(t *testing.T) {
 	for _, code := range []int{401, 403, 404, 410, 416, 429} {
 		for _, passthrough := range []bool{false, true} {
@@ -112,7 +113,7 @@ func TestMediaHTTPErrorPolicy(t *testing.T) {
 				}
 				want := 1
 				if code == 403 {
-					want = maxAttempts
+					want = denyNodes
 				}
 				open := 0
 				for _, n := range pool.All() {
@@ -120,11 +121,7 @@ func TestMediaHTTPErrorPolicy(t *testing.T) {
 						open++
 					}
 				}
-				wantOpen := 0
-				if code == 403 {
-					wantOpen = maxAttempts
-				}
-				if open != wantOpen {
+				if wantOpen := 0; open != wantOpen {
 					t.Fatalf("open breakers=%d want=%d", open, wantOpen)
 				}
 				mu.Lock()
@@ -176,7 +173,10 @@ func TestResumeHTTPErrorPolicy(t *testing.T) {
 			}
 			want := int32(1)
 			if code == 403 {
-				want = maxAttempts
+				want = denyNodes
+				if err != errRefused {
+					t.Fatalf("got %v, want the request refused", err)
+				}
 			}
 			if code == 503 {
 				want = 2
@@ -190,12 +190,8 @@ func TestResumeHTTPErrorPolicy(t *testing.T) {
 					open++
 				}
 			}
-			wantOpen := 0
-			if code == 403 {
-				wantOpen = maxAttempts
-			}
-			if open != wantOpen {
-				t.Fatalf("open breakers=%d want=%d", open, wantOpen)
+			if open != 0 {
+				t.Fatalf("open breakers=%d, want none: no node was allowed the request", open)
 			}
 			if s.ctrl.Sessions()[0].Failovers != 0 {
 				t.Fatal("failed resume counted as successful switch")
@@ -209,7 +205,7 @@ func TestResumeHTTPErrorPolicy(t *testing.T) {
 func TestDeniedNodeStaysExcluded(t *testing.T) {
 	s, pool := newTestServerNodes(t, "http://emby", fourDirectNodes)
 	n := pool.All()[0]
-	s.observe(t.Context(), n, &http.Response{StatusCode: 403}, nil)
+	s.deny(n)
 	until := s.stats.State(n).OpenUntil
 	for _, code := range []int{200, 206, 302, 401, 404, 429, 503} {
 		s.observe(t.Context(), n, &http.Response{StatusCode: code}, nil)
@@ -231,8 +227,9 @@ func TestDeniedNodeStaysExcluded(t *testing.T) {
 	cancel()
 	other := pool.All()[1]
 	s.observe(ctx, other, &http.Response{StatusCode: 403}, nil)
+	s.observe(t.Context(), other, &http.Response{StatusCode: 403}, nil)
 	if s.stats.Open(other, time.Now()) {
-		t.Fatal("cancelled request tripped breaker")
+		t.Fatal("a 403 tripped the breaker before another node was allowed the request")
 	}
 }
 
@@ -259,7 +256,10 @@ func TestPingHTTPOutcomes(t *testing.T) {
 	}
 }
 
-func TestExploreDenialTripsOnlyTestedNode(t *testing.T) {
+// An explored stretch the server refuses pauses exploration, and blames no
+// node: the session's own node reads the file at the same time, so a
+// refusal may be of the second connection, not of the node.
+func TestExploreDenialPausesExploration(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(403) }))
 	defer upstream.Close()
 	s, pool := newTestServerNodes(t, upstream.URL, fourDirectNodes)
@@ -275,11 +275,11 @@ func TestExploreDenialTripsOnlyTestedNode(t *testing.T) {
 		req, _ := http.NewRequest(http.MethodGet, upstream.URL+"/Videos/42/stream", nil)
 		probe := test{s: s, req: req, from: 0, end: 100}
 		probe.run(t.Context(), play, n)
-		if !s.stats.Open(n, time.Now()) || s.stats.Open(play.Node(), time.Now()) {
-			t.Fatal("exploration did not isolate the denied node")
+		if s.stats.Open(n, time.Now()) || s.stats.Open(play.Node(), time.Now()) {
+			t.Fatal("a refused exploration tripped a breaker")
 		}
-		if len(s.stats.Recent(n)) != 1 {
-			t.Fatal("one denial recorded more than once")
+		if _, paused := s.ctrl.Testing(); paused.IsZero() {
+			t.Fatal("a refused exploration did not pause exploration")
 		}
 		break
 	}

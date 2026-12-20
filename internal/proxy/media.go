@@ -189,7 +189,9 @@ func (w *worker) run(resp *http.Response) {
 
 // failed ends a worker no node could continue. A file that changed upstream
 // drops its old bytes; else, with no other worker left, readers waiting at
-// a gap give up, and their players re-request.
+// a gap give up, and their players re-request. A request the server refuses
+// also loses its players' right to the held bytes, so their next request
+// reaches upstream and they get the refusal.
 func (w *worker) failed(err error) {
 	if w.ctx.Err() != nil {
 		return
@@ -198,9 +200,12 @@ func (w *worker) failed(err error) {
 	ra.mu.Lock()
 	defer ra.mu.Unlock()
 	f := w.f
+	if errors.Is(err, errRefused) {
+		f.c.deauthorize()
+	}
 	if errors.Is(err, errChanged) && f.c.gen == w.gen {
 		f.c.purge()
-	} else if len(f.workers) <= 1 {
+	} else if len(f.workers) <= 1 || errors.Is(err, errRefused) {
 		f.broken = true
 	}
 	f.c.notify()
@@ -212,10 +217,13 @@ func (w *worker) failed(err error) {
 }
 
 // start opens the first job on the session's media node, failing over if
-// the node cannot connect or its exit is forbidden by the upstream.
+// the node cannot connect, or once if upstream refuses it (deny.go).
 func (w *worker) start(rng string) (*http.Response, error) {
 	n := w.play.Node()
 	var tried []*nodes.Node
+	var d denials
+	key := requestKey(w.req)
+	refused := w.s.refused.has(key)
 	w.meter.begin()
 	for i := range maxAttempts {
 		tried = append(tried, n)
@@ -223,12 +231,20 @@ func (w *worker) start(rng string) (*http.Response, error) {
 		if err == nil {
 			if resp.StatusCode == http.StatusForbidden && w.ctx.Err() == nil {
 				w.s.forbidden(w.play.Key(), n, "start")
+				if d.add(n) || refused {
+					w.s.refusedOn(&d, key, w.play.Key(), "start")
+					return resp, nil // the server refuses the request: the player decides
+				}
 				if next := w.play.Failover(tried...); next != nil && i+1 < maxAttempts {
 					resp.Body.Close()
 					n = next
 					continue
 				}
 				return resp, nil // preserve the final denial for the player
+			}
+			if resp.StatusCode < 400 {
+				w.s.allowed(&d, n)
+				w.s.refused.forget(key)
 			}
 			if n != w.play.Node() {
 				w.play.Switched(n, "error")
@@ -512,6 +528,9 @@ func (w *worker) reopen(cause error) (*http.Response, error) {
 	ctx := w.ctx
 	var n *nodes.Node
 	var tried []*nodes.Node
+	var d denials
+	key := requestKey(w.req)
+	refused := w.s.refused.has(key)
 	lastErr := error(control.ErrNoNode)
 	reason, race := "", false
 	var sw switchTo
@@ -551,18 +570,28 @@ func (w *worker) reopen(cause error) (*http.Response, error) {
 		}
 		tried = append(tried, ns...)
 		attempts += len(ns)
-		got, resp, err := w.first(ctx, ns, rng, validator, off, total)
+		got, resp, refusing, err := w.first(ctx, ns, rng, validator, off, total)
+		for _, n := range refusing {
+			d.add(n)
+		}
 		switch {
 		case err != nil:
 			lastErr = err
 		case resp.StatusCode == http.StatusForbidden:
 			resp.Body.Close()
 			lastErr = fmt.Errorf("upstream answered %s", resp.Status)
-			if ctx.Err() == nil {
-				w.s.forbidden(w.play.Key(), got, "resume")
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			w.s.forbidden(w.play.Key(), got, "resume")
+			if d.add(got) || refused {
+				w.s.refusedOn(&d, key, w.play.Key(), "resume")
+				return nil, errRefused
 			}
 			reason = "error"
 		case resp.StatusCode == http.StatusPartialContent && w.sameFile(resp, off, total, validator):
+			w.s.allowed(&d, got)
+			w.s.refused.forget(key)
 			w.node = got
 			if got != w.play.Node() {
 				w.play.Switched(got, cmp.Or(reason, "error"))
@@ -587,8 +616,10 @@ func (w *worker) reopen(cause error) (*http.Response, error) {
 
 // first opens rng on every node of ns at once and returns the first answer
 // that resumes the file, closing the others; else the most telling failure:
-// another version, a denial, another answer, a transport error.
-func (w *worker) first(ctx context.Context, ns []*nodes.Node, rng, validator string, off, total int64) (*nodes.Node, *http.Response, error) {
+// another version, a denial, another answer, a transport error. refusing
+// are the other nodes that answered 403; one answering after the winner is
+// denied at once, since the winner was allowed the same request.
+func (w *worker) first(ctx context.Context, ns []*nodes.Node, rng, validator string, off, total int64) (got *nodes.Node, resp *http.Response, refusing []*nodes.Node, err error) {
 	type opened struct {
 		n    *nodes.Node
 		resp *http.Response
@@ -608,12 +639,18 @@ func (w *worker) first(ctx context.Context, ns []*nodes.Node, rng, validator str
 			go func() { // the losers
 				for range len(ns) - i - 1 {
 					if l := <-ch; l.err == nil {
+						if l.resp.StatusCode == http.StatusForbidden && ctx.Err() == nil {
+							w.s.deny(l.n)
+						}
 						l.resp.Body.Close()
 					}
 				}
 			}()
 			for _, f := range fails {
 				if f.err == nil {
+					if f.resp.StatusCode == http.StatusForbidden {
+						refusing = append(refusing, f.n)
+					}
 					f.resp.Body.Close()
 				}
 			}
@@ -624,7 +661,7 @@ func (w *worker) first(ctx context.Context, ns []*nodes.Node, rng, validator str
 				}
 				slog.Info("raced", "session", w.play.Key(), "nodes", strings.Join(names, ", "), "won", o.n.Name)
 			}
-			return o.n, o.resp, nil
+			return o.n, o.resp, refusing, nil
 		}
 		fails = append(fails, o)
 	}
@@ -642,10 +679,13 @@ func (w *worker) first(ctx context.Context, ns []*nodes.Node, rng, validator str
 	best := slices.MaxFunc(fails, func(a, b opened) int { return cmp.Compare(rank(a), rank(b)) })
 	for _, f := range fails {
 		if f.err == nil && f.resp != best.resp {
+			if f.resp.StatusCode == http.StatusForbidden {
+				refusing = append(refusing, f.n)
+			}
 			f.resp.Body.Close()
 		}
 	}
-	return best.n, best.resp, best.err
+	return best.n, best.resp, refusing, best.err
 }
 
 // parseRange reads an answer's version, size and range, and returns its

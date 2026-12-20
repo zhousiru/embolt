@@ -1,7 +1,12 @@
 package control
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/zhousiru/embolt/internal/measure"
 )
@@ -56,5 +61,38 @@ func TestMediaPrefersNodesThatAnswer(t *testing.T) {
 	c.stats.Healthy(n["b"])
 	if alt := p.Failover(n["c"]); alt != n["b"] {
 		t.Fatalf("failover %v, want b: it answered since, a did not", alt)
+	}
+}
+
+// TestPingDenialNeedsAnotherAnswer blames a node for a 403 to its ping only
+// when another node's ping in the round was answered.
+func TestPingDenialNeedsAnotherAnswer(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		allowed  bool // after the first request
+		wantOpen int
+	}{{"refused for every node", false, 0}, {"refused for one node", true, 1}} {
+		t.Run(c.name, func(t *testing.T) {
+			var calls atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) > 1 && c.allowed {
+					return
+				}
+				w.WriteHeader(http.StatusForbidden)
+			}))
+			defer upstream.Close()
+			ctrl, n := testController(t, nil)
+			ctrl.base, _ = url.Parse(upstream.URL)
+			ctrl.pingAll(t.Context())
+			open := 0
+			for _, node := range n {
+				if ctrl.stats.Open(node, time.Now()) {
+					open++
+				}
+			}
+			if open != c.wantOpen {
+				t.Errorf("open breakers %d, want %d", open, c.wantOpen)
+			}
+		})
 	}
 }
