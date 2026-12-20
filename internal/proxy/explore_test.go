@@ -329,3 +329,29 @@ func TestStallRacesTwoNodes(t *testing.T) {
 		t.Errorf("upstream was asked %d times, want 2 at once", len(peers))
 	}
 }
+
+// TestWorkerFailsBeforeAnyNode: a scheduled worker whose first job no node
+// can open ends the stream without a node to name, rather than crashing.
+func TestWorkerFailsBeforeAnyNode(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	url := upstream.URL
+	upstream.Close() // every node's connection is refused
+
+	s, _ := newTestServer(t, url)
+	play, err := s.ctrl.Play("tv/1", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer play.Release()
+	req, _ := http.NewRequest(http.MethodGet, url+"/Videos/42/stream", nil)
+	w := testWorker(s, "tv/1", play, req, 0, 1<<20, 1<<20, `"v1"`)
+	w.node = nil // as schedule leaves it
+
+	w.run(nil)
+
+	s.ra.mu.Lock()
+	defer s.ra.mu.Unlock()
+	if !w.f.broken {
+		t.Error("the file was not marked broken after its only worker failed")
+	}
+}

@@ -204,7 +204,11 @@ func (w *worker) failed(err error) {
 		f.broken = true
 	}
 	f.c.notify()
-	slog.Warn("stream ended early; the player will re-request", "session", w.play.Key(), "node", w.node.Name, "err", measure.Redact(err))
+	node := "none" // a worker whose first job no node could open has none
+	if w.node != nil {
+		node = w.node.Name
+	}
+	slog.Warn("stream ended early; the player will re-request", "session", w.play.Key(), "node", node, "err", measure.Redact(err))
 }
 
 // start opens the first job on the session's media node, failing over if
