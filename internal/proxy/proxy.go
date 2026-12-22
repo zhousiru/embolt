@@ -44,6 +44,7 @@ type Server struct {
 	answered struct{ held, upstream atomic.Int64 } // ranged media requests, for the pane
 	upkeep   upkeep                                // of the local profile
 	refused  refusals                              // requests refused whatever the node
+	tickets  tickets                               // to renew stream tickets the server revokes
 	rp       *httputil.ReverseProxy
 }
 

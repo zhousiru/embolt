@@ -30,6 +30,10 @@ const (
 	pauseLimit  = 30 * time.Second // read-ahead full this long: close the upstream
 	stepEvery   = 2 * time.Second  // controller evaluation period
 	maxAttempts = 3
+
+	// refusedPause is how long a file the server refuses fetches nothing on
+	// its own. A player's next request still asks at once.
+	refusedPause = 15 * time.Second
 )
 
 var (
@@ -202,6 +206,7 @@ func (w *worker) failed(err error) {
 	f := w.f
 	if errors.Is(err, errRefused) {
 		f.c.deauthorize()
+		f.heldOff = time.Now().Add(refusedPause)
 	}
 	if errors.Is(err, errChanged) && f.c.gen == w.gen {
 		f.c.purge()
@@ -216,9 +221,36 @@ func (w *worker) failed(err error) {
 	slog.Warn("stream ended early; the player will re-request", "session", w.play.Key(), "node", node, "err", measure.Redact(err))
 }
 
-// start opens the first job on the session's media node, failing over if
-// the node cannot connect, or once if upstream refuses it (deny.go).
+// start opens the first job, once more with a new ticket if upstream
+// refuses the request's.
 func (w *worker) start(rng string) (*http.Response, error) {
+	resp, err := w.tryStart(rng)
+	if err == nil && resp.StatusCode == http.StatusForbidden && w.ctx.Err() == nil && w.renew() {
+		resp.Body.Close()
+		return w.tryStart(rng)
+	}
+	return resp, err
+}
+
+// renew gives the worker, and its file, a request with a new stream ticket
+// (ticket.go), and reports whether it could.
+func (w *worker) renew() bool {
+	req := w.s.renew(w.req, w.play.Key())
+	if req == nil {
+		return false
+	}
+	w.req = req
+	w.s.ra.mu.Lock()
+	defer w.s.ra.mu.Unlock()
+	if w.f.req != nil {
+		w.f.req = req
+	}
+	return true
+}
+
+// tryStart opens the first job on the session's media node, failing over if
+// the node cannot connect, or once if upstream refuses it (deny.go).
+func (w *worker) tryStart(rng string) (*http.Response, error) {
 	n := w.play.Node()
 	var tried []*nodes.Node
 	var d denials
@@ -230,7 +262,7 @@ func (w *worker) start(rng string) (*http.Response, error) {
 		resp, err := w.open(w.ctx, n, rng, "")
 		if err == nil {
 			if resp.StatusCode == http.StatusForbidden && w.ctx.Err() == nil {
-				w.s.forbidden(w.play.Key(), n, "start")
+				w.s.forbidden(w.play.Key(), n, resp, "start")
 				if d.add(n) || refused {
 					w.s.refusedOn(&d, key, w.play.Key(), "start")
 					return resp, nil // the server refuses the request: the player decides
@@ -263,10 +295,16 @@ func (w *worker) start(rng string) (*http.Response, error) {
 	return nil, control.ErrNoNode
 }
 
-// A final 403 can be specific to an exit IP. Log
-// its identity without exposing the signed media URL or player credentials.
-func (s *Server) forbidden(session string, n *nodes.Node, phase string) {
-	slog.Warn("media request forbidden", "session", session, "node", n.Name, "status", http.StatusForbidden, "phase", phase)
+// forbidden logs a final 403: the node, which may be what is refused, the
+// host that answered, and what it says, without the signed media URL or the
+// player's credentials.
+func (s *Server) forbidden(session string, n *nodes.Node, resp *http.Response, phase string) {
+	host := ""
+	if resp.Request != nil {
+		host = resp.Request.URL.Host
+	}
+	slog.Warn("media request forbidden", "session", session, "node", n.Name, "status", http.StatusForbidden, "phase", phase,
+		"host", host, "reason", reason(resp))
 }
 
 // open sends one upstream attempt on n under its own cancellable context.
@@ -506,7 +544,22 @@ func (w *worker) urgent() bool {
 // lowMark is the read-ahead under which a stalled worker races two nodes.
 const lowMark = 10 * time.Second
 
-// reopen opens the rest of the worker's job: for a new job, on the session's
+// reopen opens the rest of the worker's job, once more with a new ticket if
+// upstream refuses the request's.
+func (w *worker) reopen(cause error) (*http.Response, error) {
+	resp, err := w.tryReopen(cause)
+	if (errors.Is(err, errRefused) || errors.Is(err, errDenied)) && w.ctx.Err() == nil && w.renew() {
+		resp, err = w.tryReopen(nil)
+	}
+	if err == nil {
+		w.s.ra.mu.Lock()
+		w.f.broken = false // readers at a gap may wait again
+		w.s.ra.mu.Unlock()
+	}
+	return resp, err
+}
+
+// tryReopen opens the rest of the worker's job: for a new job, on the session's
 // media node; after a controller's switch, on its choice; after a stall or
 // error, on the session's node if another worker already moved it, else on
 // the best other node, and on the next best at once too when the read-ahead
@@ -515,7 +568,7 @@ const lowMark = 10 * time.Second
 // failures and final 403 responses try another untried node, within
 // maxAttempts. Other HTTP errors end the worker. If-Range guards against a
 // file that changed: a 200 instead of 206.
-func (w *worker) reopen(cause error) (*http.Response, error) {
+func (w *worker) tryReopen(cause error) (*http.Response, error) {
 	ra := w.s.ra
 	ra.mu.Lock()
 	off, end, c := w.off, w.end, w.f.c
@@ -578,12 +631,13 @@ func (w *worker) reopen(cause error) (*http.Response, error) {
 		case err != nil:
 			lastErr = err
 		case resp.StatusCode == http.StatusForbidden:
-			resp.Body.Close()
 			lastErr = fmt.Errorf("upstream answered %s", resp.Status)
 			if ctx.Err() != nil {
+				resp.Body.Close()
 				return nil, ctx.Err()
 			}
-			w.s.forbidden(w.play.Key(), got, "resume")
+			w.s.forbidden(w.play.Key(), got, resp, "resume")
+			resp.Body.Close()
 			if d.add(got) || refused {
 				w.s.refusedOn(&d, key, w.play.Key(), "resume")
 				return nil, errRefused
@@ -610,6 +664,9 @@ func (w *worker) reopen(cause error) (*http.Response, error) {
 		}
 		reason = cmp.Or(reason, "error")
 		n = w.play.Failover(tried...)
+	}
+	if len(d.nodes) > 0 {
+		return nil, errDenied
 	}
 	return nil, lastErr
 }

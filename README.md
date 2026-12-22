@@ -158,7 +158,8 @@ media open, resume or passthrough, a browsing request and an HLS segment
 refused on one node are sent once more on another. Allowed there, each
 refusing node is denied: its breaker opens at once (30 s, doubling up to
 10 min), and a refused primary gives way. Refused there too, the server
-refuses the request: no node is blamed, the player gets the 403, a resumed
+refuses the request: no node is blamed, a stream's ticket is renewed as
+below, and failing that the player gets the 403, a resumed
 stream's held bytes stop answering its players so their next request gets
 the 403 too, and for 2 minutes the same request tries one node only. A
 ping refused counts only when another node's ping in the round was
@@ -168,6 +169,18 @@ a success resets the backoff and a fault reopens it. Other HTTP errors
 neither fail over nor mark a node healthy: 401, 404, 410, 416 and 429
 reach the player; 5xx responses retry once on the same node after two
 seconds. HLS segments also fail over once on a transport error.
+
+Some servers sign each stream URL with a ticket (`StreamTicket`) and may
+revoke it while the file plays. Embolt keeps the PlaybackInfo request that
+earned each ticket, with the player's credentials, in memory only, for at
+most 64 media sources and a day after their last use. A ticket refused is
+renewed by sending that request again; the stream goes on at the next byte
+while the player reads the buffer, and the old URL works for the player
+from then on. A ticket the server refuses to renew is tried again after 10 s,
+doubling up to 5 min, while the file is still read. `stream ticket renewed`
+and `stream ticket not renewed` log each renewal, and `media request
+forbidden` what the server answered. After a restart of Embolt a stream
+already playing cannot be renewed: the player must start it again.
 
 The primary is the node quickest to deliver
 a page of browsing, four round trips and 3 MB, and gives way only to a node

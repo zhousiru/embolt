@@ -20,8 +20,9 @@ import (
 // another node tells them apart, so every lane follows one rule: a 403
 // counts against a node only once another node is allowed the same
 // request. Refused on denyNodes distinct nodes, the request itself is
-// refused: no node is blamed, the player gets the 403, and for refusedTTL
-// the same request tries only one node.
+// refused: no node is blamed, and for refusedTTL the same request tries only
+// one node. A media request is then sent again with a new stream ticket if
+// Embolt can get one (ticket.go); else the player gets the 403.
 
 const (
 	denyNodes  = 2
@@ -30,6 +31,10 @@ const (
 
 // errRefused ends a media read the server refuses on every node tried.
 var errRefused = errors.New("upstream refused the request on every node tried")
+
+// errDenied ends one refused on a node, with no other node able to answer:
+// whose fault it is stays open.
+var errDenied = errors.New("upstream answered 403 Forbidden, and no other node could confirm it")
 
 // denials are the nodes that one request was refused on, not yet judged.
 type denials struct{ nodes []*nodes.Node }

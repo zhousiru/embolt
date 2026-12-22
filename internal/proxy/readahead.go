@@ -128,10 +128,11 @@ type file struct {
 	rateNode   *nodes.Node     // the node soloMbps and striped were measured on
 	noStripe   *nodes.Node     // striping did not help on this node, until noStripeAt
 	noStripeAt time.Time
-	filled     bool  // the main read's read-ahead filled since the last step
-	limited    bool  // memory held a worker back since the last step
-	broken     bool  // a fetch failed with no node left: readers at a gap give up
-	probe      *test // an explore test storing its bytes: workers leave its stretch
+	filled     bool      // the main read's read-ahead filled since the last step
+	limited    bool      // memory held a worker back since the last step
+	broken     bool      // a fetch failed with no node left: readers at a gap give up
+	probe      *test     // an explore test storing its bytes: workers leave its stretch
+	heldOff    time.Time // the server refused the file: no worker starts by itself before
 	stop       context.CancelFunc
 }
 
@@ -496,6 +497,9 @@ func (f *file) busy(now time.Time, skip *worker) int {
 // may run.
 func (f *file) schedule() {
 	now := time.Now()
+	if now.Before(f.heldOff) {
+		return // the supervisor's next steps try again
+	}
 	for f.busy(now, nil) < f.allowed(now) {
 		j, ok := f.nextJob(nil)
 		if !ok {
@@ -969,8 +973,8 @@ func (s *Server) ask(f *file, h *head, rd *reader, req *http.Request, cred strin
 		ra.retire(c, w) // they fetch the old version
 	}
 	c.authorize(cred)
-	f.req = req
-	if w == nil { // the version probe
+	f.req, f.heldOff = fd.req, time.Time{} // fd's may carry a new ticket
+	if w == nil {                          // the version probe
 		resp.Body.Close()
 		if !c.present(rd.pos) { // the answer dropped what was held: fetch it
 			return nil, true, nil
@@ -1120,13 +1124,14 @@ func (s *Server) outbound(r *http.Request, target *url.URL) *http.Request {
 	req.Header = r.Header.Clone()
 	stripHopByHop(req.Header)
 	s.fixHeaders(req.Header, target)
-	return req
+	return s.tickets.refresh(req)
 }
 
 // passThrough sends a request Embolt cannot answer from the store to
 // upstream as it is, on the session's media node, and relays the answer. A
 // node that cannot connect is failed over, at most maxAttempts tries on
-// distinct nodes in all; a final 403, once (deny.go).
+// distinct nodes in all; a final 403, once (deny.go), and once more in all
+// with a new ticket.
 func (s *Server) passThrough(w http.ResponseWriter, req *http.Request, key string, mbps float64) {
 	play, err := s.ctrl.Play(key, mbps)
 	if err != nil {
@@ -1140,8 +1145,8 @@ func (s *Server) passThrough(w http.ResponseWriter, req *http.Request, key strin
 	var tried []*nodes.Node
 	var d denials
 	rk := requestKey(req)
-	refused := s.refused.has(rk)
-	for attempt := range maxAttempts {
+	refused, renewed := s.refused.has(rk), false
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if n == nil {
 			break
 		}
@@ -1150,13 +1155,21 @@ func (s *Server) passThrough(w http.ResponseWriter, req *http.Request, key strin
 		s.observe(ctx, n, resp, err)
 		if err == nil {
 			if resp.StatusCode == http.StatusForbidden && ctx.Err() == nil {
-				s.forbidden(play.Key(), n, "passthrough")
+				s.forbidden(play.Key(), n, resp, "passthrough")
 				if d.add(n) || refused {
 					s.refusedOn(&d, rk, play.Key(), "passthrough")
 				} else if next := play.Failover(tried...); next != nil && attempt+1 < maxAttempts {
 					resp.Body.Close()
 					n = next
 					continue
+				}
+				if !renewed {
+					if again := s.renew(req, play.Key()); again != nil {
+						resp.Body.Close()
+						req, rk, renewed, refused = again, requestKey(again), true, false
+						n, tried, d, attempt = play.Node(), nil, denials{}, -1
+						continue
+					}
 				}
 			} else if resp.StatusCode < 400 {
 				s.allowed(&d, n)

@@ -136,6 +136,12 @@ func (s *Server) playbackInfo(resp *http.Response, item string) error {
 		}
 		for _, field := range []string{"DirectStreamUrl", "TranscodingUrl", "Path"} {
 			if u, _ := ms[field].(string); u != "" {
+				if field == "DirectStreamUrl" {
+					if su, err := url.Parse(u); err == nil {
+						id, _ := ms["Id"].(string)
+						s.tickets.learn(ticketOf(su), id, resp.Request)
+					}
+				}
 				if rel, ok := s.localize(u); ok {
 					ms[field], changed = rel, true
 					u = rel
