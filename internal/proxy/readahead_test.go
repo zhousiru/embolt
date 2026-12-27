@@ -583,6 +583,34 @@ func TestObserveFlowsOnlyPastEveryRamp(t *testing.T) {
 	}
 }
 
+// TestAGapIsNotFull replays what a session logged: while striping, one
+// connection had read to the end of the window and waited there, and the one
+// before it crawled. The read-ahead counted as full with nothing in it, so
+// the session dropped a connection and stayed on a node delivering 0.5 Mbps
+// for 100 s.
+func TestAGapIsNotFull(t *testing.T) {
+	const mb = 1 << 20
+	f := testFile(1000*mb, 8)
+	f.window = 100 * mb
+	h := testHead(f, 60*mb, 100*mb, 0, 1, time.Now(), true) // [0, 60 MB) is still to come
+	front := &worker{f: f, h: h, off: 0, end: 60 * mb}
+	back := &worker{f: f, h: h, off: 100 * mb, end: 1000 * mb}
+	f.workers[front], f.workers[back] = struct{}{}, struct{}{}
+	if back.room() || f.filled {
+		t.Errorf("the far worker at the window's end, a gap before it: room, filled %v; want neither", f.filled)
+	}
+	if !front.room() {
+		t.Error("the worker at the gap has no room")
+	}
+
+	for i := int64(0); i < 60; i++ {
+		f.c.blocks[i] = &block{p: mb, lo: mb, n: mb}
+	}
+	if back.room() || !f.filled {
+		t.Errorf("the gap closed: filled %v, want true", f.filled)
+	}
+}
+
 // TestStripingWithoutGainStops: a file stripes while upstream delivers
 // under the bitrate; when two connections deliver no more than one did, it
 // reads on one again, and does not stripe on that node for a while.

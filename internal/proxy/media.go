@@ -488,8 +488,11 @@ func (w *worker) room() bool {
 		return false
 	}
 	ahead := w.off - h.reach
-	if ahead >= h.target() {
-		if main, _ := f.lead(now); main == h {
+	if target := h.target(); ahead >= target {
+		// A worker at the window's end does not make it full: while the file
+		// stripes, another may still be far behind, at a gap the player
+		// reaches first.
+		if main, _ := f.lead(now); main == h && h.ahead() >= target {
 			f.filled = true
 		}
 		return false
