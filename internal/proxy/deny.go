@@ -22,7 +22,9 @@ import (
 // request. Refused on denyNodes distinct nodes, the request itself is
 // refused: no node is blamed, and for refusedTTL the same request tries only
 // one node. A media request is then sent again with a new stream ticket if
-// Embolt can get one (ticket.go); else the player gets the 403.
+// Embolt can get one (ticket.go); else the player gets the 403. A file's
+// request that a node was allowed and is now refused needs no other node's
+// word when its ticket can be renewed: the server revoked the ticket.
 
 const (
 	denyNodes  = 2
@@ -144,7 +146,7 @@ func (s *Server) confirmDenial(req *http.Request, rt *route, resp *http.Response
 	if err != nil {
 		return resp, nil
 	}
-	got, err := s.send(alt, retry, rt.lane == laneControl)
+	got, err := s.send(alt, rt.reaching(alt, retry), rt.lane == laneControl)
 	switch {
 	case err != nil:
 		return resp, nil

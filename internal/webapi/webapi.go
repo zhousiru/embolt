@@ -168,9 +168,9 @@ func (d Deps) settings() view.Settings {
 	v := view.Settings{
 		ReadAheadSeconds:   cfg.Control.ReadAhead.Seconds(),
 		Connections:        cfg.Media.Connections,
+		ExitIPs:            cfg.Media.ExitIPs,
 		CacheMB:            cfg.Media.CacheMB,
 		ImageCacheMB:       cfg.Cache.SizeMB,
-		ProbeBudget:        cfg.Probes.Budget,
 		Redirect:           cfg.Upstream.Redirect,
 		Profile:            cmp.Or(cfg.Profile, "upstream"),
 		ResumeSeriesPoster: cfg.Personalization.ResumeSeriesPoster,

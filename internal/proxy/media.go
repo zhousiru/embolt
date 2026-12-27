@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -33,7 +34,7 @@ const (
 
 	// refusedPause is how long a file the server refuses fetches nothing on
 	// its own. A player's next request still asks at once.
-	refusedPause = 15 * time.Second
+	refusedPause = 30 * time.Second
 )
 
 var (
@@ -52,19 +53,16 @@ var (
 	chunks = sync.Pool{New: func() any { return new([chunkSize]byte) }}
 )
 
-// switchTo is the cause given when the controller moves a worker, and why:
-// "risk" or "faster".
-type switchTo struct {
-	n   *nodes.Node
-	why string
-}
+// switchTo is the cause given when the controller moves a worker off a node
+// that puts playback at risk.
+type switchTo struct{ n *nodes.Node }
 
-func (sw switchTo) Error() string { return sw.why }
+func (switchTo) Error() string { return "risk" }
 
 // worker fetches a file's stretches from upstream into the store, one job
-// at a time, on the session's media node. When the node fails, it resumes
-// at its next byte on another node, so the players reading the store see
-// one unbroken stream.
+// at a time, on the session's media node. When its connection fails, it
+// resumes at its next byte, on a new one or on another node, so the players
+// reading the store see one unbroken stream.
 type worker struct {
 	s    *Server
 	f    *file
@@ -235,7 +233,7 @@ func (w *worker) start(rng string) (*http.Response, error) {
 // renew gives the worker, and its file, a request with a new stream ticket
 // (ticket.go), and reports whether it could.
 func (w *worker) renew() bool {
-	req := w.s.renew(w.req, w.play.Key())
+	req := w.s.renew(w.req, w.play.Playback)
 	if req == nil {
 		return false
 	}
@@ -263,7 +261,7 @@ func (w *worker) tryStart(rng string) (*http.Response, error) {
 		if err == nil {
 			if resp.StatusCode == http.StatusForbidden && w.ctx.Err() == nil {
 				w.s.forbidden(w.play.Key(), n, resp, "start")
-				if d.add(n) || refused {
+				if d.add(n) || refused || w.revoked(n, key) {
 					w.s.refusedOn(&d, key, w.play.Key(), "start")
 					return resp, nil // the server refuses the request: the player decides
 				}
@@ -275,8 +273,7 @@ func (w *worker) tryStart(rng string) (*http.Response, error) {
 				return resp, nil // preserve the final denial for the player
 			}
 			if resp.StatusCode < 400 {
-				w.s.allowed(&d, n)
-				w.s.refused.forget(key)
+				w.allowed(&d, n, key)
 			}
 			if n != w.play.Node() {
 				w.play.Switched(n, "error")
@@ -293,6 +290,26 @@ func (w *worker) tryStart(rng string) (*http.Response, error) {
 		}
 	}
 	return nil, control.ErrNoNode
+}
+
+// allowed notes that n was allowed the request key, and judges the nodes
+// refused it.
+func (w *worker) allowed(d *denials, n *nodes.Node, key string) {
+	w.s.allowed(d, n)
+	w.s.refused.forget(key)
+	w.s.ra.mu.Lock()
+	defer w.s.ra.mu.Unlock()
+	w.f.allowedOn[n.ID] = key
+}
+
+// revoked reports whether a 403 to the request key on n says the server
+// revoked its ticket, and Embolt can ask for another: n was allowed the same
+// before.
+func (w *worker) revoked(n *nodes.Node, key string) bool {
+	w.s.ra.mu.Lock()
+	before := w.f.allowedOn[n.ID] == key
+	w.s.ra.mu.Unlock()
+	return before && w.s.tickets.find(ticketOf(w.req.URL)) != nil
 }
 
 // forbidden logs a final 403: the node, which may be what is refused, the
@@ -321,7 +338,7 @@ func (w *worker) open(ctx context.Context, n *nodes.Node, rng, ifRange string) (
 	setOrDel(req.Header, "If-Range", ifRange)
 
 	t0 := time.Now()
-	resp, via, err := w.s.fetch(n, req)
+	resp, via, err := w.s.fetch(w.play.Playback, n, req)
 	watchdog.Stop()
 	if err == nil && actx.Err() != nil { // it answered as time ran out, or as the file closed
 		resp.Body.Close()
@@ -331,6 +348,7 @@ func (w *worker) open(ctx context.Context, n *nodes.Node, rng, ifRange string) (
 		w.s.observe(ctx, n, resp, err)
 		cancel(err)
 		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			w.play.Tried(n, 0)
 			slog.Warn("media attempt failed", "session", w.play.Key(), "node", n.Name, "phase", "answer",
 				"err", measure.Redact(err), "link", via, "took_s", round1(time.Since(t0).Seconds()))
 		}
@@ -341,11 +359,12 @@ func (w *worker) open(ctx context.Context, n *nodes.Node, rng, ifRange string) (
 	return resp, nil
 }
 
-// fetch sends req through n, through n's cached redirect link when it has
-// one, and says how it reached the file: "direct" from the server itself,
-// "cached" through a link resolved earlier, or "resolved" through a
+// fetch sends play's req through n, through n's cached redirect link when it
+// has one, and says how it reached the file: "direct" from the server
+// itself, "cached" through a link resolved earlier, or "resolved" through a
 // redirect followed now.
-func (s *Server) fetch(n *nodes.Node, req *http.Request) (*http.Response, string, error) {
+func (s *Server) fetch(play *control.Playback, n *nodes.Node, req *http.Request) (*http.Response, string, error) {
+	req = reaching(play, n, req)
 	if s.cfg.Load().Upstream.Redirect == "pass" {
 		resp, err := n.Media().RoundTrip(req)
 		return resp, "direct", err
@@ -370,16 +389,16 @@ func (s *Server) fetch(n *nodes.Node, req *http.Request) (*http.Response, string
 	return resp, "direct", err
 }
 
-// warm keeps a spare connection to where n reads the file, so a seek's
-// first request skips the connection's setup: it asks for one byte, which
-// leaves the connection idle in n's pool.
-func (s *Server) warm(ctx context.Context, n *nodes.Node, tmpl *http.Request) {
+// warm keeps a spare connection to where play's node reads the file, so a
+// seek's first request skips the connection's setup: it asks for one byte,
+// which leaves the connection idle in the node's pool.
+func (s *Server) warm(ctx context.Context, play *control.Playback, tmpl *http.Request) {
 	ctx, cancel := context.WithTimeout(ctx, answerAfter)
 	defer cancel()
 	req := tmpl.Clone(ctx)
 	req.Header.Set("Range", "bytes=0-0")
 	req.Header.Del("If-Range")
-	resp, _, err := s.fetch(n, req)
+	resp, _, err := s.fetch(play, play.Node(), req)
 	if err != nil {
 		return
 	}
@@ -533,19 +552,16 @@ func (w *worker) awaitRoom(a *attempt) error {
 	return nil
 }
 
-// urgent reports whether the worker's head is short enough of bytes that a
-// failing node must be replaced at once: under the controller's low mark.
-// Requires ra.mu.
-func (w *worker) urgent() bool {
+// ahead is the read-ahead of the worker's head.
+func (w *worker) ahead() time.Duration {
+	w.s.ra.mu.Lock()
+	defer w.s.ra.mu.Unlock()
 	h, f := w.h, w.f
 	if h == nil || f.bitrate <= 0 {
-		return true
+		return 0
 	}
-	return float64(h.ahead())*8/(f.bitrate*1e6) < lowMark.Seconds()
+	return time.Duration(float64(h.ahead()) * 8 / (f.bitrate * 1e6) * float64(time.Second))
 }
-
-// lowMark is the read-ahead under which a stalled worker races two nodes.
-const lowMark = 10 * time.Second
 
 // reopen opens the rest of the worker's job, once more with a new ticket if
 // upstream refuses the request's.
@@ -562,20 +578,22 @@ func (w *worker) reopen(cause error) (*http.Response, error) {
 	return resp, err
 }
 
-// tryReopen opens the rest of the worker's job: for a new job, on the session's
-// media node; after a controller's switch, on its choice; after a stall or
-// error, on the session's node if another worker already moved it, else on
-// the best other node, and on the next best at once too when the read-ahead
-// is low, keeping whichever answers first. Until the new attempt is past its
-// ramp, the node is not judged on what the worker delivers. Connection
-// failures and final 403 responses try another untried node, within
-// maxAttempts. Other HTTP errors end the worker. If-Range guards against a
-// file that changed: a 200 instead of 206.
+// tryReopen opens the rest of the worker's job: for a new job, or after a
+// stall or error, on the session's media node; after a controller's switch,
+// on its choice. When the session's node fails the worker, it reconnects
+// through it once, unless it keeps failing, since a dead connection says
+// little of its node and another node costs the session an exit IP; then it
+// tries others, best first. With the read-ahead under control.RiskAhead it
+// asks two at once, and keeps whichever answers first. Until the new attempt
+// is past its ramp, the node is not judged on what the worker delivers. A
+// final 403 tries another node too, unless the ticket was revoked. The nodes
+// tried are at most maxAttempts. Other HTTP errors end the worker. If-Range
+// guards against a file that changed: a 200 instead of 206.
 func (w *worker) tryReopen(cause error) (*http.Response, error) {
 	ra := w.s.ra
 	ra.mu.Lock()
 	off, end, c := w.off, w.end, w.f.c
-	total, validator, urgent := c.total, c.validator, w.urgent()
+	total, validator := c.total, c.validator
 	ra.mu.Unlock()
 	rng := fmt.Sprintf("bytes=%d-", off)
 	if end < total {
@@ -588,22 +606,32 @@ func (w *worker) tryReopen(cause error) (*http.Response, error) {
 	key := requestKey(w.req)
 	refused := w.s.refused.has(key)
 	lastErr := error(control.ErrNoNode)
-	reason, race := "", false
+	reason := ""
+	race := true // once
+	home, faulted := w.play.Node(), false
+	// next is the node to try once n failed the worker.
+	next := func(n *nodes.Node) *nodes.Node {
+		if n == home && !faulted {
+			if faulted = true; w.play.Fault(n) {
+				return n
+			}
+		}
+		return w.play.Failover(tried...)
+	}
 	var sw switchTo
 	switch {
 	case cause == nil:
-		n = w.play.Node()
+		n = home
 		if n != w.node {
 			w.meter.begin()
 		} else {
 			w.meter.restart() // the same node, a new stretch: its setup is the node's own
 		}
 	case errors.As(cause, &sw):
-		n, reason = sw.n, sw.why
+		n, reason = sw.n, sw.Error()
 		w.meter.begin()
 	default:
 		w.meter.begin()
-		tried = append(tried, w.node)
 		reason = "error"
 		if errors.Is(cause, errStall) {
 			reason = "stall"
@@ -611,21 +639,29 @@ func (w *worker) tryReopen(cause error) (*http.Response, error) {
 		w.s.stats.Record(w.node, measure.Sample{Kind: measure.KindPassive, Err: measure.Redact(cause)})
 		w.logFailed(cause)
 		w.s.links.forget(w.node, w.req.URL.String(), measure.Redact(cause)) // a link that stalled may be revoked: resolve it afresh
-		if n = w.play.Node(); n == w.node {
-			n = w.play.Failover(w.node)
-			race = urgent
-		} // else another worker of the session moved it already: follow, rather than race it elsewhere
+		if n = home; n == w.node {
+			tried = append(tried, n)
+			faulted = !w.delivered() // nothing on it: not a connection lost, but a node that carries no video
+			if faulted {
+				w.play.Tried(n, 0)
+			}
+			n = next(n)
+		} // else another worker of the session moved it already: follow
 	}
 	for attempts := 0; attempts < maxAttempts && n != nil; {
 		ns := []*nodes.Node{n}
-		if race {
+		if race && len(tried) > 0 && w.ahead() < control.RiskAhead {
 			if alt := w.play.Failover(append(tried, n)...); alt != nil {
 				ns = append(ns, alt)
 			}
 			race = false
 		}
-		tried = append(tried, ns...)
-		attempts += len(ns)
+		for _, n := range ns {
+			if !slices.Contains(tried, n) {
+				tried = append(tried, n)
+				attempts++
+			}
+		}
 		got, resp, refusing, err := w.first(ctx, ns, rng, validator, off, total)
 		for _, n := range refusing {
 			d.add(n)
@@ -641,17 +677,18 @@ func (w *worker) tryReopen(cause error) (*http.Response, error) {
 			}
 			w.s.forbidden(w.play.Key(), got, resp, "resume")
 			resp.Body.Close()
-			if d.add(got) || refused {
+			if d.add(got) || refused || w.revoked(got, key) {
 				w.s.refusedOn(&d, key, w.play.Key(), "resume")
 				return nil, errRefused
 			}
-			reason = "error"
+			reason, faulted, race = "error", true, false // not the connection's fault
 		case resp.StatusCode == http.StatusPartialContent && w.sameFile(resp, off, total, validator):
-			w.s.allowed(&d, got)
-			w.s.refused.forget(key)
+			w.allowed(&d, got, key)
 			w.node = got
 			if got != w.play.Node() {
 				w.play.Switched(got, cmp.Or(reason, "error"))
+			} else if faulted {
+				slog.Info("reconnected", "session", w.play.Key(), "node", got.Name, "reason", reason, "ahead_s", round1(w.ahead().Seconds()))
 			}
 			w.setLive(resp.Body.(*attempt))
 			return resp, nil
@@ -666,7 +703,7 @@ func (w *worker) tryReopen(cause error) (*http.Response, error) {
 			return nil, ctx.Err()
 		}
 		reason = cmp.Or(reason, "error")
-		n = w.play.Failover(tried...)
+		n = next(n)
 	}
 	if len(d.nodes) > 0 {
 		return nil, errDenied
@@ -689,6 +726,16 @@ func (w *worker) first(ctx context.Context, ns []*nodes.Node, rng, validator str
 	for _, n := range ns {
 		go func() {
 			resp, err := w.open(ctx, n, rng, validator)
+			if err == nil && len(ns) > 1 && resp.StatusCode == http.StatusPartialContent {
+				if err = resp.Body.(*attempt).begin(); err != nil { // it answers, but carries no video
+					resp.Body.Close()
+					if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+						w.s.stats.Record(n, measure.Sample{Kind: measure.KindPassive, Err: measure.Redact(err)})
+						w.play.Tried(n, 0)
+						slog.Warn("media attempt failed", "session", w.play.Key(), "node", n.Name, "phase", "first byte", "err", measure.Redact(err))
+					}
+				}
+			}
 			ch <- opened{n, resp, err}
 		}()
 	}
@@ -817,6 +864,13 @@ type attempt struct {
 	resumed time.Time     // when it last came back from a wait
 }
 
+// delivered reports whether the worker's live attempt read anything.
+func (w *worker) delivered() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.live != nil && w.live.got > 0
+}
+
 // logFailed says how the worker's live attempt ended, when cause failed it
 // mid-transfer: the node, the error, what it delivered first, whether it
 // went through a cached link, and whether it had just come back from a
@@ -834,6 +888,21 @@ func (w *worker) logFailed(cause error) {
 		attrs = append(attrs, "paused_s", round1(a.paused.Seconds()), "since_pause_s", round1(time.Since(a.resumed).Seconds()))
 	}
 	slog.Warn("media attempt failed", attrs...)
+}
+
+// begin waits for the attempt's first byte, and leaves it to be read.
+func (a *attempt) begin() error {
+	watchdog := time.AfterFunc(stallAfter, func() { a.cancel(errStall) })
+	defer watchdog.Stop()
+	b := make([]byte, 1)
+	if _, err := io.ReadFull(a.ReadCloser, b); err != nil {
+		return a.cause(err)
+	}
+	a.ReadCloser = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(b), a.ReadCloser), a.ReadCloser}
+	return nil
 }
 
 func (a *attempt) Close() error {

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/zhousiru/embolt/internal/nodes"
@@ -36,6 +37,38 @@ func Ping(ctx context.Context, n *nodes.Node, base *url.URL) (Sample, error) {
 		}
 	}
 	return Sample{Kind: KindPing, TTFB: ttfb}, nil
+}
+
+// traceURL answers with the address it is asked from, as "ip=".
+const traceURL = "https://1.1.1.1/cdn-cgi/trace"
+
+// Exit asks Cloudflare for n's exit IP.
+func Exit(ctx context.Context, n *nodes.Node) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, traceURL, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := n.Control().RoundTrip(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+	if err != nil {
+		return "", err
+	}
+	return parseTrace(string(raw))
+}
+
+func parseTrace(body string) (string, error) {
+	for line := range strings.Lines(body) {
+		if ip, ok := strings.CutPrefix(strings.TrimSpace(line), "ip="); ok && ip != "" {
+			return ip, nil
+		}
+	}
+	return "", errors.New("the trace names no IP")
 }
 
 // fault turns a transport error into a node-fault sample, unless the probe

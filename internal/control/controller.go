@@ -46,17 +46,22 @@ type Controller struct {
 	base  *url.URL
 
 	lastActive atomic.Int64
-	kick       chan struct{} // asks Run for an early ping round
-	pinged     atomic.Int64  // when the last ping round ended, unix ns
+	kick       chan struct{}                                             // asks Run for an early ping round
+	pinged     atomic.Int64                                              // when the last ping round ended, unix ns
+	finding    atomic.Bool                                               // exits are being looked up
+	lookup     func(context.Context, *nodes.Node) (ip string, err error) // measure.Exit
 
 	mu      sync.Mutex
 	primary *nodes.Node
 	plays   map[string]*Playback
-	refused time.Time            // exploration paused until
-	testing *nodes.Node          // under a speed test, nil if none
-	tested  map[string]time.Time // when each node, by ID, last took a test's turn
-	ended   []ended              // newest last, within keepEnded
-	peak    float64              // highest bitrate played within peakMemory
+	refused time.Time                       // exploration paused until
+	exits   map[string]exit                 // by node ID, as last looked up
+	past    map[string]map[string]time.Time // by session key: an ended session's reached, until window after
+	testing *nodes.Node                     // under a speed test, nil if none
+	tested  map[string]time.Time            // when each node, by ID, last took a test's turn
+	failed  map[string]time.Time            // when each node, by ID, was last tried at a session's video and did not carry it
+	ended   []ended                         // newest last, within keepEnded
+	peak    float64                         // highest bitrate played within peakMemory
 	peakAt  time.Time
 }
 
@@ -68,6 +73,10 @@ func New(cfg *config.Store, pool *nodes.Pool, stats *measure.Stats) *Controller 
 		base:   cfg.Load().Upstream.Base(),
 		plays:  map[string]*Playback{},
 		tested: map[string]time.Time{},
+		failed: map[string]time.Time{},
+		exits:  map[string]exit{},
+		past:   map[string]map[string]time.Time{},
+		lookup: measure.Exit,
 		kick:   make(chan struct{}, 1),
 	}
 }
@@ -118,13 +127,13 @@ func (c *Controller) pingInterval() time.Duration {
 	}
 }
 
-// Refused pauses exploration for 1 h: the server answered an explored
+// Refused pauses exploration for window: the server answered an explored
 // stretch with 403 or 429.
 func (c *Controller) Refused() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.refused = time.Now().Add(time.Hour)
-	slog.Warn("server refused an explored node; pausing exploration for 1 h")
+	c.refused = time.Now().Add(window)
+	slog.Warn("server refused an explored node; pausing exploration for 15 min")
 }
 
 // Primary is the node for control traffic: the quickest to deliver a burst
@@ -274,6 +283,7 @@ func (c *Controller) pingAll(ctx context.Context) {
 	c.pinged.Store(time.Now().UnixNano())
 	slog.Info("pinged", "nodes", len(all), "ok", ok.Load(), "took_s", round1(time.Since(start).Seconds()))
 	c.reconsiderPrimary()
+	go c.findExits(ctx)
 }
 
 // typicalMbps is the bitrate to judge at when none is known: the highest
@@ -298,15 +308,22 @@ func (c *Controller) playing() bool {
 func (c *Controller) expire() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	maps.DeleteFunc(c.tested, func(_ string, at time.Time) bool { return time.Since(at) > retestAfter })
+	for _, m := range []map[string]time.Time{c.tested, c.failed} {
+		maps.DeleteFunc(m, func(_ string, at time.Time) bool { return time.Since(at) >= window })
+	}
 	for key, p := range c.plays {
 		if len(p.streams) == 0 && time.Since(p.idle) > playLinger {
 			delete(c.plays, key)
+			c.past[key] = p.reached
 			c.end(p)
 			slog.Info("playback ended", "session", key, "media", p.node.Name, "failovers", p.failovers,
 				"tests", p.tests, "minutes", round1(p.idle.Sub(p.started).Minutes()))
 		}
 	}
+	maps.DeleteFunc(c.past, func(_ string, reached map[string]time.Time) bool {
+		maps.DeleteFunc(reached, func(_ string, at time.Time) bool { return time.Since(at) >= window })
+		return len(reached) == 0
+	})
 }
 
 // usable lists nodes whose breaker is closed and that pass keep (nil = all).

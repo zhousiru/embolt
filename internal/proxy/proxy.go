@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptrace"
 	"net/http/httputil"
 	"net/url"
 	"strconv"
@@ -270,7 +271,7 @@ type routeTransport struct{ s *Server }
 
 func (t routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	rt := routeOf(req)
-	resp, err := t.s.send(rt.node, req, rt.lane == laneControl)
+	resp, err := t.s.send(rt.node, rt.reaching(rt.node, req), rt.lane == laneControl)
 	switch {
 	case err == nil && resp.StatusCode == http.StatusForbidden && req.Context().Err() == nil &&
 		(rt.lane == laneControl || rt.play != nil):
@@ -278,12 +279,32 @@ func (t routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	case err == nil || req.Context().Err() != nil:
 	case rt.play != nil:
 		if alt := rt.play.Failover(rt.node); alt != nil {
-			return t.s.send(alt, req, false)
+			return t.s.send(alt, rt.reaching(alt, req), false)
 		}
 	case rt.lane == laneControl:
 		return t.s.failoverControl(req, rt.node, err)
 	}
 	return resp, err
+}
+
+// reaching is reaching for the route's session, if it has one.
+func (rt *route) reaching(n *nodes.Node, req *http.Request) *http.Request {
+	if rt.play == nil {
+		return req
+	}
+	return reaching(rt.play.Playback, n, req)
+}
+
+// reaching is req, to be sent through n, telling p once it was: from then on
+// the server may have seen p's stream from n's exit IP.
+func reaching(p *control.Playback, n *nodes.Node, req *http.Request) *http.Request {
+	return req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		WroteRequest: func(i httptrace.WroteRequestInfo) {
+			if i.Err == nil {
+				p.Reached(n)
+			}
+		},
+	}))
 }
 
 // controlAttempts caps the distinct nodes one control request may try.

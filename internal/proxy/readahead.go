@@ -128,11 +128,12 @@ type file struct {
 	rateNode   *nodes.Node     // the node soloMbps and striped were measured on
 	noStripe   *nodes.Node     // striping did not help on this node, until noStripeAt
 	noStripeAt time.Time
-	filled     bool      // the main read's read-ahead filled since the last step
-	limited    bool      // memory held a worker back since the last step
-	broken     bool      // a fetch failed with no node left: readers at a gap give up
-	probe      *test     // an explore test storing its bytes: workers leave its stretch
-	heldOff    time.Time // the server refused the file: no worker starts by itself before
+	filled     bool              // the main read's read-ahead filled since the last step
+	limited    bool              // memory held a worker back since the last step
+	broken     bool              // a fetch failed with no node left: readers at a gap give up
+	probe      *test             // an explore test storing its bytes: workers leave its stretch
+	heldOff    time.Time         // the server refused the file: no worker starts by itself before
+	allowedOn  map[string]string // by node ID: the request, by requestKey, the server last allowed it
 	stop       context.CancelFunc
 }
 
@@ -164,7 +165,7 @@ func (ra *readAhead) file(s *Server, key, ck string) *file {
 	if f == nil {
 		c := ra.content(ck)
 		c.files++
-		f = &file{s: s, ra: ra, key: key, c: c, workers: map[*worker]struct{}{}, want: 1}
+		f = &file{s: s, ra: ra, key: key, c: c, workers: map[*worker]struct{}{}, allowedOn: map[string]string{}, want: 1}
 		ra.files[key] = f
 	}
 	return f
@@ -691,11 +692,11 @@ func (f *file) supervise(ctx context.Context) {
 			continue // nothing played: nothing to judge
 		}
 		if warm {
-			go f.s.warm(ctx, play.Node(), req)
+			go f.s.warm(ctx, play.Playback, req)
 		}
-		if n, why := play.Step(obs); n != nil {
+		if n := play.Step(obs); n != nil {
 			for _, w := range workers {
-				w.redirect(switchTo{n, why})
+				w.redirect(switchTo{n})
 			}
 			continue
 		}
@@ -706,7 +707,7 @@ func (f *file) supervise(ctx context.Context) {
 			if t != nil {
 				go t.run(ctx, play, n)
 			} else {
-				play.Probed(0)
+				play.Probed()
 			}
 		}
 	}
@@ -1151,7 +1152,7 @@ func (s *Server) passThrough(w http.ResponseWriter, req *http.Request, key strin
 			break
 		}
 		tried = append(tried, n)
-		resp, _, err := s.fetch(n, req.Clone(ctx))
+		resp, _, err := s.fetch(play.Playback, n, req.Clone(ctx))
 		s.observe(ctx, n, resp, err)
 		if err == nil {
 			if resp.StatusCode == http.StatusForbidden && ctx.Err() == nil {
@@ -1164,7 +1165,7 @@ func (s *Server) passThrough(w http.ResponseWriter, req *http.Request, key strin
 					continue
 				}
 				if !renewed {
-					if again := s.renew(req, play.Key()); again != nil {
+					if again := s.renew(req, play.Playback); again != nil {
 						resp.Body.Close()
 						req, rk, renewed, refused = again, requestKey(again), true, false
 						n, tried, d, attempt = play.Node(), nil, denials{}, -1

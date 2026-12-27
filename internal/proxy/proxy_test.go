@@ -82,7 +82,10 @@ func TestFailoverMidStream(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	px := newTestProxy(t, upstream.URL)
+	s, _ := newTestServer(t, upstream.URL)
+	s.ctrl.Refused() // no test: it would read this small file whole, and spare the failover
+	px := httptest.NewServer(s)
+	defer px.Close()
 	req, _ := http.NewRequest(http.MethodGet, px.URL+"/Videos/42/stream?Static=true&PlaySessionId=p1", nil)
 	req.Header.Set("Range", "bytes=1000-")
 	start := time.Now()
@@ -101,8 +104,8 @@ func TestFailoverMidStream(t *testing.T) {
 	if d := time.Since(start); d > stallAfter+5*time.Second {
 		t.Errorf("failover took %v", d)
 	}
-	if n := requests.Load(); n != 2 {
-		t.Errorf("upstream saw %d requests, want 2", n)
+	if n := requests.Load(); n != 3 {
+		t.Errorf("upstream saw %d requests, want 3: the read, then the same node and another at once", n)
 	}
 }
 
@@ -168,7 +171,6 @@ func newTestServerNodes(t *testing.T, upstream, nodeYAML string, extra ...string
 	cfg := mustParse(t, upstream, `
 proxies:
 `+nodeYAML+`
-probes: {budget: 0}
 `+dataDir(t, extra)+strings.Join(extra, "\n"))
 	store := config.Static(cfg)
 	ctx, cancel := context.WithCancel(context.Background())

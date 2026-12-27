@@ -2,6 +2,8 @@ package control
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,12 +16,17 @@ import (
 // samples from 10 minutes ago.
 func testController(t *testing.T, rates map[string][]float64) (*Controller, map[string]*nodes.Node) {
 	t.Helper()
-	cfg, err := config.Parse([]byte(`
-upstream: {url: "http://127.0.0.1:1"}
-proxies:
+	return testControllerNodes(t, rates, `
   - {name: a, type: direct, udp: false}
   - {name: b, type: direct, udp: true}
-  - {name: c, type: direct, udp: true, tfo: true}
+  - {name: c, type: direct, mptcp: true}`)
+}
+
+func testControllerNodes(t *testing.T, rates map[string][]float64, proxies string) (*Controller, map[string]*nodes.Node) {
+	t.Helper()
+	cfg, err := config.Parse([]byte(`
+upstream: {url: "http://127.0.0.1:1"}
+proxies:` + proxies + `
 data_dir: ` + t.TempDir()))
 	if err != nil {
 		t.Fatal(err)
@@ -36,10 +43,14 @@ data_dir: ` + t.TempDir()))
 		byName[n.Name] = n
 		record(stats, n, 10*time.Minute, rates[n.Name]...)
 	}
-	if len(byName) != 3 {
-		t.Fatalf("nodes %v, want a, b and c", byName)
+	if want := strings.Count(proxies, "name:"); len(byName) != want {
+		t.Fatalf("nodes %v, want %d", byName, want)
 	}
-	return New(store, pool, stats), byName
+	c := New(store, pool, stats)
+	c.lookup = func(context.Context, *nodes.Node) (string, error) {
+		return "", errors.New("no lookups in tests")
+	}
+	return c, byName
 }
 
 // record records rate samples on n, one per window, the last taken age ago.
@@ -53,7 +64,7 @@ func record(stats *measure.Stats, n *nodes.Node, age time.Duration, mbps ...floa
 
 // step runs s's step as if stepGap passed since the last, so a deficit
 // accrues as it does between real steps.
-func step(s *Stream, o Observation) (*nodes.Node, string) {
+func step(s *Stream, o Observation) *nodes.Node {
 	if !s.stepped.IsZero() {
 		s.stepped = s.stepped.Add(-stepGap)
 	}
@@ -87,22 +98,59 @@ func TestStartPrefersAFastEnoughPrimary(t *testing.T) {
 }
 
 // TestStepMovesWhenBehind: a node delivering under the bitrate with the
-// read-ahead under riskAhead for riskSteps steps moves the session to a
-// faster node, and only to a faster one.
+// read-ahead under RiskAhead moves the session to a node measured lately to
+// carry it, else to one that was faster, and to no other.
 func TestStepMovesWhenBehind(t *testing.T) {
-	c, n := testController(t, map[string][]float64{"a": {100}, "b": {50}})
+	c, n := testController(t, map[string][]float64{"a": {100}, "c": {10}})
+	record(c.stats, n["b"], 2*time.Hour, 50)
 	s, _ := c.Play("tv/1", 22)
 	if s.Node() != n["a"] {
 		t.Fatalf("media node %v, want a", s.Node())
 	}
 	for _, secs := range []float64{15, 14, 13} {
-		if got, why := step(s, behind(secs)); got != nil {
-			t.Fatalf("a behind, the fastest node: Step = %v (%s), want stay", got, why)
+		if got := step(s, behind(secs)); got != nil {
+			t.Fatalf("a behind, the fastest node: Step = %v, want stay", got)
 		}
 	}
 	record(c.stats, n["a"], 0, 5, 5, 5) // a sags under b
-	if got, why := step(s, behind(12)); got != n["b"] || why != "risk" {
-		t.Errorf("a sagging: Step = %v (%s), want a move to b for risk", got, why)
+	if got := step(s, behind(12)); got != n["b"] {
+		t.Errorf("a sagging: Step = %v, want a move to b", got)
+	}
+
+	c, n = testController(t, map[string][]float64{"a": {100}, "b": {50}})
+	s, _ = c.Play("tv/1", 22)
+	step(s, behind(15))
+	step(s, behind(14))
+	if got := step(s, behind(13)); got != n["b"] {
+		t.Errorf("a behind, b measured lately at twice the bitrate: Step = %v, want b, whatever a's average", got)
+	}
+}
+
+// TestStepReturnsWhenNothingElseIsFaster: a node the session left comes last,
+// but is still a way out when the others are slower than its own.
+func TestStepReturnsWhenNothingElseIsFaster(t *testing.T) {
+	c, n := testController(t, map[string][]float64{"a": {100}, "b": {15}, "c": {5}})
+	s, _ := c.Play("tv/1", 22)
+	s.Switched(n["b"], "stall")
+	s.switched = time.Time{}
+	step(s, behind(16))
+	step(s, behind(15))
+	if got := step(s, behind(14)); got != n["a"] {
+		t.Errorf("b behind, c slower: Step = %v, want a, left but faster", got)
+	}
+	fail := func(name string) {
+		c.stats.Record(n[name], measure.Sample{Kind: measure.KindPassive, Err: "timeout"})
+	}
+	fail("a")
+	for range 3 {
+		if got := step(s, behind(13)); got != nil {
+			t.Errorf("a down: Step = %v, want stay", got)
+		}
+	}
+	c.stats.Healthy(n["a"])
+	fail("c")
+	if got := s.Failover(); got != n["a"] {
+		t.Errorf("c down: Failover = %v, want a, left but working", got)
 	}
 }
 
@@ -117,10 +165,10 @@ func TestStepStaysWhileTheNodeKeepsUp(t *testing.T) {
 		{ReadAhead: time.Second, Fetched: 22, Flowing: true},
 		{ReadAhead: 0, Fetched: 22, Flowing: true},
 		{ReadAhead: 14 * time.Second, Full: true, Fetched: 1, Flowing: true},
-		{ReadAhead: 30 * time.Second, Fetched: 1, Flowing: true},
+		{ReadAhead: CalmAhead, Fetched: 1, Flowing: true},
 	} {
 		for range 3 {
-			if got, _ := step(s, o); got != nil || s.state != "ok" {
+			if got := step(s, o); got != nil || s.state != "ok" {
 				t.Errorf("%+v: Step = %v, state %q; want stay, ok", o, got, s.state)
 			}
 		}
@@ -138,13 +186,13 @@ func TestStepRidesOutNoise(t *testing.T) {
 		if i%2 == 0 {
 			mbps = 10
 		}
-		if got, _ := step(s, Observation{Fetched: mbps, Flowing: true}); got != nil || s.state != "ok" {
+		if got := step(s, Observation{Fetched: mbps, Flowing: true}); got != nil || s.state != "ok" {
 			t.Fatalf("step %d at %v Mbps: Step = %v, state %q, deficit %v; want stay, ok", i, mbps, got, s.state, s.deficit)
 		}
 	}
 	// Under the bitrate for good, it falls behind and moves.
 	for range 4 {
-		if got, _ := step(s, Observation{Fetched: 10, Flowing: true}); got != nil {
+		if got := step(s, Observation{Fetched: 10, Flowing: true}); got != nil {
 			if got != n["b"] {
 				t.Errorf("behind: moved to %v, want b", got)
 			}
@@ -165,13 +213,13 @@ func TestOnlyTheLeadStreamDecides(t *testing.T) {
 	step(play, Observation{ReadAhead: 30 * time.Second, Played: 1e6, Fetched: 22, Flowing: true})
 	// The scan reads a little, slowly: alone it would look behind.
 	for range 3 {
-		if got, _ := scan.Step(Observation{ReadAhead: time.Second, Played: 1e3, Fetched: 1, Flowing: true}); got != nil {
+		if got := scan.Step(Observation{ReadAhead: time.Second, Played: 1e3, Fetched: 1, Flowing: true}); got != nil {
 			t.Errorf("a side connection switched the session to %v", got)
 		}
 	}
 	// The same on the lead stream does move the session.
 	step(play, Observation{ReadAhead: time.Second, Played: 1e6, Fetched: 1, Flowing: true})
-	if got, _ := step(play, Observation{ReadAhead: time.Second, Played: 1e6, Fetched: 1, Flowing: true}); got != n["b"] {
+	if got := step(play, Observation{ReadAhead: time.Second, Played: 1e6, Fetched: 1, Flowing: true}); got != n["b"] {
 		t.Errorf("lead stream behind: Step = %v, want a switch to b", got)
 	}
 }
@@ -190,8 +238,8 @@ func TestStepDoesNotReturnToANodeItJustLeft(t *testing.T) {
 		t.Fatalf("media node %v, want a, the faster of late", s.Node())
 	}
 	for _, secs := range []float64{19, 18, 17} {
-		if got, why := step(s, behind(secs)); got != nil {
-			t.Errorf("Step = %v (%s), want stay: b sagged half a minute ago", got, why)
+		if got := step(s, behind(secs)); got != nil {
+			t.Errorf("Step = %v, want stay: b sagged half a minute ago", got)
 		}
 	}
 }
@@ -201,16 +249,16 @@ func TestStepWaitsAfterASwitch(t *testing.T) {
 	s, _ := c.Play("tv/1", 22)
 	s.Switched(n["c"], "stall")
 	for _, secs := range []float64{3, 2, 1} {
-		if got, _ := step(s, behind(secs)); got != nil {
+		if got := step(s, behind(secs)); got != nil {
 			t.Errorf("moments after a switch: Step = %v, want stay", got)
 		}
 	}
 	s.switched = s.switched.Add(-minSwitchGap)
-	if got, _ := step(s, behind(1)); got != nil {
+	if got := step(s, behind(1)); got != nil {
 		t.Errorf("one step after the switch settled: Step = %v, want stay: the deficit starts afresh", got)
 	}
-	if got, _ := step(s, behind(1)); got != n["a"] {
-		t.Errorf("once the switch settled: Step = %v, want a, the fastest", got)
+	if got := step(s, behind(1)); got != n["b"] {
+		t.Errorf("once the switch settled: Step = %v, want b: the session just left a, though it is faster", got)
 	}
 }
 
@@ -226,11 +274,11 @@ func TestStepJudgesOnlyAFlowingNode(t *testing.T) {
 	step(s, behind(1))
 	short := s.deficit
 	for range 5 {
-		if got, why := step(s, Observation{Fetched: 0}); got != nil || s.deficit != short {
-			t.Fatalf("an upstream opening: Step = %v (%s), deficit %v; want stay, deficit %v", got, why, s.deficit, short)
+		if got := step(s, Observation{Fetched: 0}); got != nil || s.deficit != short {
+			t.Fatalf("an upstream opening: Step = %v, deficit %v; want stay, deficit %v", got, s.deficit, short)
 		}
 	}
-	if got, _ := step(s, behind(1)); got != n["b"] {
+	if got := step(s, behind(1)); got != n["b"] {
 		t.Errorf("flowing again and behind: Step = %v, deficit %v; want a move to b", got, s.deficit)
 	}
 }
@@ -252,15 +300,16 @@ func TestStepStartsAfreshAfterAGap(t *testing.T) {
 	step(s, Observation{ReadAhead: 9 * time.Second, Fetched: 41, Flowing: true})
 	s.stepped = s.stepped.Add(-97 * time.Second)
 	for _, o := range []Observation{{Fetched: 0, Flowing: true}, {Fetched: 0}, {Fetched: 14, Flowing: true}} {
-		if got, why := s.Step(o); got != nil {
-			t.Fatalf("back after 97 s: Step(%+v) = %v (%s), deficit %v; want stay", o, got, why, s.deficit)
+		if got := s.Step(o); got != nil {
+			t.Fatalf("back after 97 s: Step(%+v) = %v, deficit %v; want stay", o, got, s.deficit)
 		}
 		s.stepped = s.stepped.Add(-stepGap)
 	}
 }
 
 // TestFailoverTakesTheFastestOther: a hard failure goes to the fastest node
-// but the one that failed and the session's own.
+// but the one that failed and the session's own; one the session left lately
+// comes last.
 func TestFailoverTakesTheFastestOther(t *testing.T) {
 	c, n := testController(t, map[string][]float64{"a": {100}, "b": {50}, "c": {20}})
 	s, _ := c.Play("tv/1", 10)
@@ -268,8 +317,15 @@ func TestFailoverTakesTheFastestOther(t *testing.T) {
 		t.Errorf("a failed: Failover = %v, want b", got)
 	}
 	s.Switched(n["b"], "stall")
+	if got := s.Failover(n["b"]); got != n["c"] {
+		t.Errorf("b failed: Failover = %v, want c: the session just left a", got)
+	}
+	if got := s.Failover(n["b"], n["c"]); got != n["a"] {
+		t.Errorf("b and c failed: Failover = %v, want a, the last left", got)
+	}
+	s.left[n["a"].ID] = time.Now().Add(-window)
 	if got := s.Failover(n["b"]); got != n["a"] {
-		t.Errorf("b failed: Failover = %v, want a", got)
+		t.Errorf("b failed, a left window ago: Failover = %v, want a", got)
 	}
 }
 
@@ -322,7 +378,7 @@ func TestPrimaryMovesOnlyWhenQuickerAndIdle(t *testing.T) {
 // TestSessionShowsItsSteps: the session view shows the last step, keeps the
 // steps for the chart, and outlives the session once it ends.
 func TestSessionShowsItsSteps(t *testing.T) {
-	c, _ := testController(t, map[string][]float64{"a": {500}, "b": {110}})
+	c, _ := testController(t, map[string][]float64{"a": {500}, "b": {20}})
 	s, _ := c.Play("tv/1", 22.2)
 	if st := c.Session("tv/1").Session.State; st != "starting" {
 		t.Errorf("before a step: state %q, want starting", st)
@@ -346,7 +402,7 @@ func TestSessionShowsItsSteps(t *testing.T) {
 	if d := c.Session("tv/1"); d.Session.State != "low" || d.Session.LowSeconds < stepGap.Seconds() || len(d.History) != 4 {
 		t.Errorf("behind under the low mark: %+v, want low", d.Session)
 	}
-	step(s, Observation{ReadAhead: 30 * time.Second, Fetched: 40})
+	step(s, Observation{ReadAhead: CalmAhead, Fetched: 40})
 	if d := c.Session("tv/1"); d.Session.State != "ok" || d.Session.LowSeconds >= 2*stepGap.Seconds() {
 		t.Errorf("a long read-ahead again: %+v, want ok, low unchanged", d.Session)
 	}
@@ -377,128 +433,96 @@ func TestUnknownBitrateUsesTheRecentPeak(t *testing.T) {
 	}
 }
 
-// TestExploreWithinBudget: one test runs at a time, and the next waits
-// until the session has played the test's bytes over its budget.
-func TestExploreWithinBudget(t *testing.T) {
-	c, n := testController(t, map[string][]float64{"a": {50}})
-	s, _ := c.Play("tv/1", 40)
+// TestExploreKeepsAStandby: a session whose node holds stays on it, and tests
+// the others one at a time, only until one is known to carry it; again once
+// that is window old, or it fails.
+func TestExploreKeepsAStandby(t *testing.T) {
+	c, n := testController(t, map[string][]float64{"a": {100}})
+	s, _ := c.Play("tv/1", 22)
 	if s.Node() != n["a"] {
 		t.Fatalf("media node %v, want a", s.Node())
 	}
+	calm := Observation{ReadAhead: 100 * time.Second, Full: true, Fetched: 22, Flowing: true}
+	step(s, calm)
 	first := s.Explore()
 	if first == nil || first == n["a"] {
-		t.Fatalf("Explore = %v, want b or c, never measured", first)
+		t.Fatalf("no standby known: Explore = %v, want b or c", first)
 	}
 	if got := s.Explore(); got != nil {
 		t.Errorf("explored %v while a test runs", got)
 	}
-	s.Probed(ProbeBytes)
-	// 5% of 40 Mbps is 250 kB/s: a 32 MiB test buys 134 s of quiet.
-	if wait := time.Until(s.nextTest); wait < 133*time.Second || wait > 135*time.Second {
-		t.Errorf("next test in %v, want 134 s", wait)
+	s.Tried(first, 0)
+	s.Probed()
+	second := s.Explore()
+	if second == nil || second == first || second == n["a"] {
+		t.Fatalf("the first carried nothing: Explore = %v, want the node not tested yet", second)
 	}
-	if got := s.Explore(); got != nil {
-		t.Fatalf("explored %v right after a test", got)
-	}
-	s.nextTest = time.Now()
-	if got := s.Explore(); got == nil {
-		t.Fatal("Explore = nil once the session earned a test")
-	}
-}
-
-// TestExploreTakesTurns: a node never measured is tested first, then the
-// one measured longest ago; a node measured within retestAfter waits.
-func TestExploreTakesTurns(t *testing.T) {
-	c, n := testController(t, map[string][]float64{"a": {50}})
-	s, _ := c.Play("tv/1", 10)
-	explore := func() *nodes.Node {
-		t.Helper()
-		got := s.Explore()
-		if got != nil {
-			s.Probed(0)
-			s.nextTest = time.Time{}
-			c.tested[got.ID] = time.Now().Add(-2 * retestAfter) // only the samples below set turns
+	record(c.stats, second, 0, 60)
+	s.Tried(second, 60)
+	s.Probed()
+	for range 5 {
+		if to, test := step(s, calm), s.Explore(); to != nil || test != nil {
+			t.Fatalf("%v is known to carry it: moved to %v, explored %v; want neither", second, to, test)
 		}
-		return got
 	}
-	record(c.stats, n["b"], 2*time.Hour, 10)
-	if got := explore(); got != n["c"] {
-		t.Fatalf("Explore = %v, want c, never measured", got)
+	for id := range c.tested {
+		c.tested[id] = time.Now().Add(-window)
 	}
-	record(c.stats, n["c"], time.Hour, 900)
-	if got := explore(); got != n["b"] {
-		t.Fatalf("Explore = %v, want b, measured longest ago, slow as it was", got)
-	}
-	record(c.stats, n["b"], 10*time.Minute, 10)
-	if got := explore(); got != n["c"] {
-		t.Fatalf("Explore = %v, want c, measured an hour ago", got)
-	}
-	record(c.stats, n["c"], 0, 900)
-	if got := explore(); got != nil {
-		t.Errorf("Explore = %v, want none: every node measured lately", got)
-	}
-}
-
-// TestExploreCountsAFailedTest replays 15:10:56-15:13:44 of the 2026-10-06
-// session ZHOUSIRU-PC/1513207: a node that never answered a test stayed
-// never measured, so it came first again at every test, four times in three
-// minutes, while thirty nodes waited for their first.
-func TestExploreCountsAFailedTest(t *testing.T) {
-	c, n := testController(t, map[string][]float64{"a": {50}})
-	s, _ := c.Play("tv/1513207", 10)
-	record(c.stats, n["b"], 2*time.Hour, 30)
-	if got := s.Explore(); got != n["c"] {
-		t.Fatalf("Explore = %v, want c, never measured", got)
-	}
-	s.Probed(0) // it stalled: no rate
-	s.nextTest = time.Time{}
-	if got := s.Explore(); got != n["b"] {
-		t.Fatalf("after c failed its test: Explore = %v, want b, whose turn came longest ago", got)
-	}
-	s.Probed(0)
-	s.nextTest = time.Time{}
+	s.Tried(second, 0)
 	if got := s.Explore(); got != nil {
-		t.Fatalf("Explore = %v, want none: every node took its turn lately", got)
-	}
-	c.tested[n["c"].ID] = time.Now().Add(-retestAfter - time.Second)
-	if got := s.Explore(); got != n["c"] {
-		t.Errorf("Explore = %v, want c once its turn is retestAfter old", got)
+		t.Errorf("both failed within window: Explore = %v, want nothing to test", got)
 	}
 }
 
-// TestMigratesToAFarFasterNode: a session that keeps up moves to a node
-// measured lately at migrateGain times its own node's rate, once it has
-// been on its node for migrateGap.
-func TestMigratesToAFarFasterNode(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		mbps  float64
-		age   time.Duration
-		moves bool
-	}{
-		{"far faster", 120, 10 * time.Minute, true},
-		{"a little faster", 36, 10 * time.Minute, false},
-		{"far faster, long ago", 120, time.Hour, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c, n := testController(t, map[string][]float64{"a": {30}})
-			s, _ := c.Play("tv/1", 10)
-			if s.Node() != n["a"] {
-				t.Fatalf("media node %v, want a", s.Node())
-			}
-			record(c.stats, n["b"], tc.age, tc.mbps)
-			full := Observation{ReadAhead: time.Minute, Full: true}
-			if got, _ := step(s, full); got != nil {
-				t.Fatalf("moved to %v moments after play started", got)
-			}
-			s.started = s.started.Add(-migrateGap)
-			got, why := step(s, full)
-			switch {
-			case tc.moves && (got != n["b"] || why != "faster"):
-				t.Errorf("Step = %v (%s), want a move to b for speed", got, why)
-			case !tc.moves && got != nil:
-				t.Errorf("Step = %v (%s), want stay", got, why)
-			}
-		})
+// TestExploreStopsOnceItKnows: tests go to the best node first, and end once
+// one is known to carry the bitrate; the session moves there only when its
+// read-ahead runs low.
+func TestExploreStopsOnceItKnows(t *testing.T) {
+	c, n := testControllerNodes(t, map[string][]float64{"a": {100}}, `
+  - {name: a, type: direct}
+  - {name: b, type: direct, udp: true}
+  - {name: c, type: direct, tfo: true}
+  - {name: never tested, type: direct, mptcp: true}`)
+	record(c.stats, n["b"], 2*time.Hour, 80)
+	record(c.stats, n["c"], 2*time.Hour, 60)
+	s, _ := c.Play("tv/1", 22)
+	record(c.stats, n["a"], 0, 5, 5, 5, 5, 5, 5, 5, 5) // a sags for good
+	for range 3 {
+		step(s, behind(40))
+	}
+	if got := s.Explore(); got != n["b"] {
+		t.Fatalf("Explore = %v, want b, the fastest known", got)
+	}
+	record(c.stats, n["b"], 0, 3, 3, 3, 3, 3, 3, 3, 3) // no longer
+	s.Probed()
+	if got := s.Explore(); got != n["c"] {
+		t.Fatalf("b tested slow: Explore = %v, want c", got)
+	}
+	record(c.stats, n["c"], 0, 60)
+	s.Probed()
+	if got := s.Explore(); got != nil {
+		t.Errorf("c carries the bitrate: explored %v, want nothing", got)
+	}
+	if got := step(s, behind(25)); got != nil {
+		t.Errorf("with 25 s of read-ahead: Step = %v, want stay", got)
+	}
+	if got := step(s, behind(18)); got != n["c"] {
+		t.Errorf("with 18 s of read-ahead: Step = %v, want c", got)
+	}
+}
+
+// TestDeficitIsSoonPaid: a node that recovers after a long sag is even
+// within a few steps.
+func TestDeficitIsSoonPaid(t *testing.T) {
+	c, _ := testController(t, map[string][]float64{"a": {100}})
+	s, _ := c.Play("tv/1", 20)
+	for range 20 {
+		step(s, behind(40))
+	}
+	for range 4 {
+		step(s, Observation{ReadAhead: 25 * time.Second, Fetched: 40, Flowing: true})
+	}
+	if s.behind() {
+		t.Errorf("deficit %v after 8 s at twice the bitrate, want under %v", s.deficit, maxDeficit)
 	}
 }

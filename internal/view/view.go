@@ -39,6 +39,7 @@ type Store struct {
 type Limits struct {
 	LowMarkSeconds   float64 `json:"lowMarkSeconds"`
 	ReadAheadSeconds float64 `json:"readAheadSeconds"`
+	ExitIPs          int     `json:"exitIPs"` // most a session reads through in 15 min, 0 for no limit
 }
 
 type NodeRef struct {
@@ -59,6 +60,7 @@ type Session struct {
 	Connections  int       `json:"connections"`  // upstream connections of its main read
 	Failovers    int       `json:"failovers"`
 	Tests        int       `json:"tests"`
+	ExitIPs      int       `json:"exitIPs"`    // it read through within the last 15 min
 	LowSeconds   float64   `json:"lowSeconds"` // behind with the read-ahead under the low mark
 	Started      time.Time `json:"started"`
 	Ended        time.Time `json:"ended,omitzero"`
@@ -159,9 +161,9 @@ type Filtered struct {
 type Settings struct {
 	ReadAheadSeconds   float64    `json:"readAheadSeconds"`
 	Connections        int        `json:"connections"`
+	ExitIPs            int        `json:"exitIPs"` // most a session reads through in 15 min, 0 for no limit
 	CacheMB            int64      `json:"cacheMB"`
 	ImageCacheMB       int64      `json:"imageCacheMB"`
-	ProbeBudget        float64    `json:"probeBudget"`
 	Redirect           string     `json:"redirect"` // follow or pass
 	Profile            string     `json:"profile"`  // upstream or local
 	ResumeSeriesPoster bool       `json:"resumeSeriesPoster"`

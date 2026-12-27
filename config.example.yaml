@@ -36,6 +36,9 @@ proxy-providers:
 # media:
 #   connections: 2          # most connections one file's main read stripes over, 1-8;
 #                           # 1 turns striping off
+#   exit_ips: 4             # most exit IPs one playback reads through in any 15 min,
+#                           # speed tests and failovers included; more only when
+#                           # none of them works; 0 sets no limit
 #   cache_mb: 2048          # media kept on disk under data_dir/media; 0 keeps it in
 #                           # memory only. Turning it on or off needs a restart.
 
@@ -48,9 +51,6 @@ proxy-providers:
 
 # personalization:          # requires profile: local; defaults to off
 #   resume_series_poster: false # missing episode images in Continue Watching use the series poster
-
-# probes:
-#   budget: 0.05            # share of a session's bitrate spent on speed tests; 0 turns them off
 
 # listen: ":8096"
 # tls: {listen: ":8920", cert: /config/cert.pem, key: /config/key.pem}

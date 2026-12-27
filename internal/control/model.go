@@ -39,9 +39,10 @@ func burstMs(st measure.State) float64 {
 
 // ranked is a node with its state as of the ranking.
 type ranked struct {
-	n    *nodes.Node
-	st   measure.State
-	tier int
+	n     *nodes.Node
+	st    measure.State
+	tier  int
+	grade grade
 }
 
 // faster orders nodes for media, fastest first: a measured rate before
@@ -61,13 +62,46 @@ func rttMs(st measure.State) float64 {
 	return st.RTT.Value
 }
 
-// rank orders ns for media: healthiest tier first, then fastest.
-func (c *Controller) rank(ns []*nodes.Node) []ranked {
+// grade is what window says of a node for one playback.
+type grade int
+
+const (
+	carries grade = iota // measured with headroom over the bitrate, and has not failed since
+	unknown
+	falls // the session left it, it carried nothing, or less than the bitrate
+)
+
+// grade judges n for p on what happened within window.
+func (c *Controller) grade(p *Playback, n *nodes.Node, st measure.State) grade {
+	bad := c.failed[n.ID]
+	if at := p.left[n.ID]; at.After(bad) {
+		bad = at
+	}
+	switch rate, now := st.Rate, time.Now(); {
+	case rate.Measured() && now.Sub(rate.At) < window && rate.At.After(bad):
+		switch {
+		case rate.Value >= headroom*p.bitrate:
+			return carries
+		case rate.Value < p.bitrate:
+			return falls
+		}
+	case now.Sub(bad) < window:
+		return falls
+	}
+	return unknown
+}
+
+// rank orders ns for p: the healthiest tier first, then the best grade, then
+// the fastest.
+func (c *Controller) rank(p *Playback, ns []*nodes.Node) []ranked {
 	out := make([]ranked, len(ns))
 	for i, n := range ns {
-		out[i] = ranked{n, c.stats.State(n), c.tier(n)}
+		st := c.stats.State(n)
+		out[i] = ranked{n, st, c.tier(n), c.grade(p, n, st)}
 	}
-	slices.SortStableFunc(out, func(a, b ranked) int { return cmp.Or(cmp.Compare(a.tier, b.tier), faster(a.st, b.st)) })
+	slices.SortStableFunc(out, func(a, b ranked) int {
+		return cmp.Or(cmp.Compare(a.tier, b.tier), cmp.Compare(a.grade, b.grade), faster(a.st, b.st))
+	})
 	return out
 }
 

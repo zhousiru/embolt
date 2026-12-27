@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -200,6 +201,7 @@ func testWorker(s *Server, key string, play *control.Stream, req *http.Request, 
 	}
 	w := f.newWorker(job{h, off, end})
 	w.node = play.Node()
+	w.live = &attempt{node: play.Node(), got: 1, opened: time.Now()} // a connection that carried video
 	return w
 }
 
@@ -244,17 +246,17 @@ func TestWorkersMoveTogether(t *testing.T) {
 	video := testWorker(s, "tv/1", play, req, 1000, size, size, `"v1"`)
 	audio := testWorker(s, "tv/1", play, req, 400_000, size, size, `"v1"`)
 	side := testWorker(s, "tv/1", play, req, 800_000, size, size, `"v1"`)
-	resumeOn(video, switchTo{other, "risk"}, other)
-	resumeOn(audio, switchTo{other, "risk"}, other)
+	resumeOn(video, switchTo{other}, other)
+	resumeOn(audio, switchTo{other}, other)
 	resumeOn(side, errStall, other) // the session already moved: follow it
 	if f := s.ctrl.Sessions()[0].Failovers; f != 1 {
 		t.Errorf("one move of three workers counted %d failovers, want 1", f)
 	}
 }
 
-// TestServerErrorKeepsTheNode: a worker resuming after a stall onto a node
-// whose answer is a server error ends there, rather than trying more nodes
-// that would get the same answer.
+// TestServerErrorKeepsTheNode: a worker resuming after a stall whose answer
+// is a server error ends there, rather than trying more nodes that would get
+// the same answer.
 func TestServerErrorKeepsTheNode(t *testing.T) {
 	var mu sync.Mutex
 	asked := 0
@@ -277,8 +279,8 @@ func TestServerErrorKeepsTheNode(t *testing.T) {
 	if _, err := w.reopen(errStall); err == nil || errors.Is(err, control.ErrNoNode) {
 		t.Fatalf("resume = %v, want the server's error", err)
 	}
-	if asked != 2 {
-		t.Errorf("upstream asked %d times, want 2: one node, retried once", asked)
+	if asked != 4 {
+		t.Errorf("upstream asked %d times, want 4: two nodes at once, each retried once", asked)
 	}
 	if f := s.ctrl.Sessions()[0].Failovers; f != 0 {
 		t.Errorf("a server error counted %d failovers", f)
@@ -286,8 +288,8 @@ func TestServerErrorKeepsTheNode(t *testing.T) {
 }
 
 // TestStallRacesTwoNodes: a worker whose read-ahead is low and whose node
-// stalls opens the rest on the two best other nodes at once, and keeps the
-// one that answers first.
+// stalls opens the rest on that node and the best other at once, and keeps
+// the one that answers first.
 func TestStallRacesTwoNodes(t *testing.T) {
 	file := make([]byte, 1<<20)
 	var mu sync.Mutex
@@ -328,6 +330,87 @@ func TestStallRacesTwoNodes(t *testing.T) {
 	if len(peers) != 2 {
 		t.Errorf("upstream was asked %d times, want 2 at once", len(peers))
 	}
+}
+
+// longAhead gives w a read-ahead of minutes.
+func longAhead(w *worker) {
+	ra := w.s.ra
+	ra.mu.Lock()
+	defer ra.mu.Unlock()
+	w.f.bitrate = 0.001
+	w.off = w.f.c.store(0, make([]byte, chunkSize))
+}
+
+// TestLongReadAheadReconnects: with a long read-ahead, a worker whose
+// connection fails reconnects once through the session's node before it
+// takes another; not at all with that node given up on, or when the
+// connection carried nothing: the node answers, but brings no video.
+func TestLongReadAheadReconnects(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fails int32 // requests cut before an answer
+		open  bool  // the node's breaker is
+		got   int64 // what the failed connection had read
+		moves bool
+		asked int32
+	}{
+		{"works again at once", 0, false, 1, false, 1},
+		{"gone", 1, false, 1, true, 2},
+		{"works, but its breaker is open", 0, true, 1, true, 1},
+		{"answers, but carries nothing", 0, false, 0, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := make([]byte, 1<<20)
+			var asked atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if asked.Add(1) <= tc.fails {
+					conn, _, _ := w.(http.Hijacker).Hijack()
+					conn.Close()
+					return
+				}
+				w.Header().Set("ETag", `"v1"`)
+				http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(file))
+			}))
+			defer upstream.Close()
+			s, _ := newTestServerNodes(t, upstream.URL, fourDirectNodes)
+			play, err := s.ctrl.Play("tv/1", 20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer play.Release()
+			media := play.Node()
+			req, _ := http.NewRequest(http.MethodGet, upstream.URL+"/Videos/42/stream", nil)
+			size := int64(len(file))
+			w := testWorker(s, "tv/1", play, req, 0, size, size, `"v1"`)
+			longAhead(w)
+			w.setLive(&attempt{node: media, got: tc.got, opened: time.Now()})
+			if tc.open {
+				s.deny(media)
+			}
+			resp, err := w.reopen(errStall)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if moved := w.node != media; moved != tc.moves || asked.Load() != tc.asked {
+				t.Errorf("moved %v after %d requests, want %v after %d", moved, asked.Load(), tc.moves, tc.asked)
+			}
+			ses := s.ctrl.Sessions()[0]
+			if want := btoi(tc.moves); ses.Failovers != want {
+				t.Errorf("%d failovers, want %d", ses.Failovers, want)
+			}
+			if want := btoi(tc.moves && tc.fails > 0) + 1; ses.ExitIPs != want {
+				t.Errorf("%d exit IPs used, want %d", ses.ExitIPs, want)
+			}
+		})
+	}
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // TestWorkerFailsBeforeAnyNode: a scheduled worker whose first job no node

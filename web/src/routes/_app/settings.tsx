@@ -35,11 +35,11 @@ function Settings() {
           <Item label={<Term label="Connections per video" help={terms.connections.help} />} config="media.connections">
             Up to {s.connections}
           </Item>
+          <Item label={<Term label="Exit IPs per video" help={terms.exitIPs.help} />} config="media.exit_ips">
+            {s.exitIPs > 0 ? `Up to ${s.exitIPs} in 15 min` : 'No limit'}
+          </Item>
           <Item label={<Term label="Media cache on disk" help={terms.cache.help} />} config="media.cache_mb">
             {s.cacheMB > 0 ? `${s.cacheMB.toLocaleString()} MB` : <Badge>Off</Badge>}
-          </Item>
-          <Item label={<Term label="Speed test budget" help="The share of each video’s data Embolt may spend testing other nodes" />} config="probes.budget">
-            {s.probeBudget > 0 ? `${Math.round(s.probeBudget * 100)}%` : <Badge>Off</Badge>}
           </Item>
           <Item label="Redirects" config="upstream.redirect">
             {s.redirect === 'follow' ? 'Embolt follows them' : 'Passed to the player'}

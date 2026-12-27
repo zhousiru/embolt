@@ -27,6 +27,7 @@ var errUnserved = errors.New("not served") // the node answered, but not with th
 // test is one speed test of a file's stretch.
 type test struct {
 	s         *Server
+	play      *control.Playback
 	req       *http.Request // the file's outbound template
 	from, end int64         // first and last byte
 	f         *file
@@ -76,19 +77,24 @@ func (t *test) leave() {
 // a failure, which never counts against the session's media node.
 func (t *test) run(ctx context.Context, play *control.Stream, n *nodes.Node) {
 	defer t.leave()
+	t.play = play.Playback
 	m := meter{kind: measure.KindExplore, warm: rampTime}
 	got, err := t.read(ctx, n, &m)
 	if smp, ok := m.end(); ok {
 		t.s.stats.Record(n, smp)
 	}
-	if err != nil && !errors.Is(err, errUnserved) && !errors.Is(err, context.Canceled) {
-		t.s.stats.Record(n, measure.Sample{Kind: measure.KindExplore, Err: measure.Redact(err)})
-	}
-	play.Probed(got)
 	mbps := 0.0
 	if m.totalDur > 0 {
 		mbps = math.Round(float64(m.total)*8/m.totalDur.Seconds()/1e5) / 10
 	}
+	switch {
+	case err == nil:
+		play.Tried(n, mbps)
+	case !errors.Is(err, errUnserved) && !errors.Is(err, context.Canceled):
+		t.s.stats.Record(n, measure.Sample{Kind: measure.KindExplore, Err: measure.Redact(err)})
+		play.Tried(n, 0)
+	}
+	play.Probed()
 	errMsg := ""
 	if err != nil {
 		errMsg = measure.Redact(err)
@@ -109,7 +115,7 @@ func (t *test) read(ctx context.Context, n *nodes.Node, m *meter) (int64, error)
 	req := t.req.Clone(ctx)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", t.from, t.end))
 	req.Header.Del("If-Range")
-	resp, via, err := t.s.fetch(n, req)
+	resp, via, err := t.s.fetch(t.play, n, req)
 	t.via = via
 	if err != nil {
 		err = causeOf(ctx, err)

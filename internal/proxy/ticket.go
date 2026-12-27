@@ -16,22 +16,24 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zhousiru/embolt/internal/control"
 	"github.com/zhousiru/embolt/internal/measure"
+	"github.com/zhousiru/embolt/internal/nodes"
 )
 
 // Some servers sign each stream URL with a ticket bound to one play session,
 // and may revoke it while the file plays. The player cannot tell: it reads
 // on until the read-ahead runs dry, then fails. So Embolt keeps, in memory,
 // the PlaybackInfo request that earned each ticket. When the server refuses
-// the ticket on every node tried (deny.go), Embolt asks again as the player
-// did, and reads on with the new one. Requests the player still sends with
+// the ticket (deny.go), Embolt asks again as the player did, on the session's
+// media node, and reads on with the new one. Requests the player still sends with
 // the old ticket go upstream with the new one.
 
 const (
 	grantCap     = 64
 	grantTTL     = 24 * time.Hour
 	renewTimeout = 20 * time.Second
-	renewWait    = 10 * time.Second // between renewals of one grant, doubling
+	renewWait    = 30 * time.Second // between renewals of one grant, doubling
 	renewWaitMax = 5 * time.Minute  // ...up to this
 	renewCalm    = 10 * time.Minute // without a renewal: the wait starts over
 )
@@ -162,7 +164,8 @@ func withTicket(req *http.Request, t ticket) *http.Request {
 // renew answers a stream request the server refused with one it may allow:
 // the same with a new ticket. It returns nil when the request has no ticket
 // Embolt can renew, a renewal failed, or one ran a moment ago.
-func (s *Server) renew(req *http.Request, session string) *http.Request {
+func (s *Server) renew(req *http.Request, play *control.Playback) *http.Request {
+	session := play.Key()
 	old := ticketOf(req.URL)
 	g := s.tickets.find(old)
 	if g == nil {
@@ -185,7 +188,7 @@ func (s *Server) renew(req *http.Request, session string) *http.Request {
 	}
 	g.last = time.Now()
 	g.waits++
-	t, err := s.askTicket(g)
+	t, err := s.askTicket(g, play.Node())
 	if err == nil && t.stream == old.stream {
 		err = errors.New("the server gave the same ticket again")
 	}
@@ -198,17 +201,13 @@ func (s *Server) renew(req *http.Request, session string) *http.Request {
 	return withTicket(req, t)
 }
 
-// askTicket sends g's PlaybackInfo request again, on the primary, and reads
-// the ticket of g's source from the answer.
-func (s *Server) askTicket(g *grant) (ticket, error) {
+// askTicket sends g's PlaybackInfo request again, on n, which will read with
+// the ticket, and returns the ticket of g's source from the answer.
+func (s *Server) askTicket(g *grant, n *nodes.Node) (ticket, error) {
 	// Not the caller's context: others may be waiting for this ticket too.
 	ctx, cancel := context.WithTimeout(context.Background(), renewTimeout)
 	defer cancel()
 	req, err := rewind(g.info.WithContext(ctx))
-	if err != nil {
-		return ticket{}, err
-	}
-	n, err := s.ctrl.Primary()
 	if err != nil {
 		return ticket{}, err
 	}

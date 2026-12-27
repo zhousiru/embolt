@@ -44,6 +44,7 @@ export interface Store {
 export interface Limits {
   lowMarkSeconds: number /* float64 */;
   readAheadSeconds: number /* float64 */;
+  exitIPs: number /* int */; // most a session reads through in 15 min, 0 for no limit
 }
 export interface NodeRef {
   id: string;
@@ -64,6 +65,7 @@ export interface Session {
   connections: number /* int */; // upstream connections of its main read
   failovers: number /* int */;
   tests: number /* int */;
+  exitIPs: number /* int */; // it read through within the last 15 min
   lowSeconds: number /* float64 */; // behind with the read-ahead under the low mark
   started: string;
   ended?: string;
@@ -171,9 +173,9 @@ export interface Filtered {
 export interface Settings {
   readAheadSeconds: number /* float64 */;
   connections: number /* int */;
+  exitIPs: number /* int */; // most a session reads through in 15 min, 0 for no limit
   cacheMB: number /* int64 */;
   imageCacheMB: number /* int64 */;
-  probeBudget: number /* float64 */;
   redirect: string; // follow or pass
   profile: string; // upstream or local
   resumeSeriesPoster: boolean;

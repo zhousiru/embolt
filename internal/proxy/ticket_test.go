@@ -143,6 +143,48 @@ func TestRevokedTicketIsRenewedMidStream(t *testing.T) {
 	}
 }
 
+// TestRevokedTicketAsksNoOtherNode: a node the ticket worked on is refused
+// it now. The worker renews it at once and reads on through the same node:
+// no other shows the server its exit IP.
+func TestRevokedTicketAsksNoOtherNode(t *testing.T) {
+	file := make([]byte, 1<<20)
+	up := newTicketServer(t, file, 0)
+	s, _ := newTestServerNodes(t, up.URL, fourDirectNodes)
+	px := httptest.NewServer(s)
+	defer px.Close()
+	u := play(t, px.URL)
+	stream, err := s.ctrl.Play("tv/1", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Release()
+	req, _ := http.NewRequest(http.MethodGet, up.URL+strings.TrimPrefix(u, px.URL), nil)
+	size := int64(len(file))
+	w := testWorker(s, "tv/1", stream, req, 0, size, size, `"v1"`)
+	longAhead(w)
+	media := stream.Node()
+	resume := func(cause error, streams, infos int) {
+		t.Helper()
+		resp, err := w.reopen(cause)
+		if err != nil {
+			t.Fatalf("resume after %v: %v", cause, err)
+		}
+		resp.Body.Close()
+		up.set(func() {
+			if up.streams != streams || up.infos != infos {
+				t.Errorf("%d stream requests and %d for PlaybackInfo, want %d and %d", up.streams, up.infos, streams, infos)
+			}
+		})
+	}
+	resume(nil, 1, 1)
+	w.live.got = 1 // it carried video before the ticket went
+	up.set(func() { up.valid = "none" })
+	resume(errStall, 3, 2) // refused, then served with the new ticket
+	if ses := s.ctrl.Sessions()[0]; w.node != media || ses.ExitIPs != 1 || ses.Failovers != 0 {
+		t.Errorf("on %v after %d failovers and %d exit IPs, want %v after 0 and 1", w.node, ses.Failovers, ses.ExitIPs, media)
+	}
+}
+
 // TestRevokedTicketIsRenewedForNewRequests: a new request with the old URL,
 // and one Embolt passes through, both work after a revocation, on one renewal.
 func TestRevokedTicketIsRenewedForNewRequests(t *testing.T) {
@@ -200,6 +242,7 @@ func TestRefusedFileRests(t *testing.T) {
 	file := bytes.Repeat([]byte("0123456789abcdef"), 1<<20) // 16 MiB
 	up := newTicketServer(t, file, 8<<20)
 	s, _ := newTestServerNodes(t, up.URL, fourDirectNodes)
+	s.ctrl.Refused() // no test: its stream request would count here
 	px := httptest.NewServer(s)
 	defer px.Close()
 	u := play(t, px.URL)

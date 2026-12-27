@@ -67,6 +67,9 @@ function SessionDetail() {
           <Stat label={terms.failovers.label} help={terms.failovers.help}>
             {s.failovers || <span className="text-zinc-400">None</span>}
           </Stat>
+          <Stat label={terms.exitIPs.label} help={terms.exitIPs.help} sub={limits && limits.exitIPs > 0 ? `Up to ${limits.exitIPs} in 15 min` : undefined}>
+            {s.exitIPs || <span className="text-zinc-400">None</span>}
+          </Stat>
           <Stat label={terms.atRisk.label} help={terms.atRisk.help}>
             {s.lowSeconds >= 1 ? <span className="text-rose-600 dark:text-rose-400">{duration(s.lowSeconds)}</span> : <span className="text-zinc-400">None</span>}
           </Stat>

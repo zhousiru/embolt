@@ -22,6 +22,7 @@ export const terms = {
   download: { label: 'Download rate', help: 'How fast Embolt is downloading this video from your server' },
   bitrate: { label: 'Bitrate', help: 'The rate the video needs to play without stopping' },
   connections: { label: 'Connections', help: 'Embolt opens a second connection when one can’t keep up with the bitrate' },
+  exitIPs: { label: 'Exit IPs', help: 'Addresses your server saw one video read from in 15 min. Some servers cut off a video read from too many, so Embolt goes over the limit only when none of them works.' },
   failovers: { label: 'Failovers', help: 'Times the stream moved to another node because its node failed or stalled' },
   atRisk: { label: 'Time at risk', help: 'Time spent falling behind with a low buffer' },
   browsingNode: { label: 'Browsing node', help: 'Carries browsing, images and API calls. Embolt picks the node that loads pages fastest.' },
@@ -34,8 +35,8 @@ export const terms = {
 /** A session's state, as a badge. */
 export const sessionStates: Record<string, { label: string; tone: Tone; help: string }> = {
   starting: { label: 'Starting', tone: 'accent', help: 'Opening the stream' },
-  ok: { label: 'Smooth', tone: 'good', help: 'The node keeps up with the bitrate, or the buffer is full' },
-  risk: { label: 'Behind', tone: 'warn', help: 'The node has fallen at least 3 s short of the bitrate while the buffer was low' },
+  ok: { label: 'Smooth', tone: 'good', help: 'The node keeps up with the bitrate, or the buffer is long' },
+  risk: { label: 'Behind', tone: 'warn', help: 'The node has fallen at least 3 s short of the bitrate, and the buffer is under 60 s' },
   low: { label: 'At risk', tone: 'bad', help: 'Behind with a low buffer. The player may stop to buffer.' },
   idle: { label: 'Idle', tone: 'neutral', help: 'No stream open' },
   ended: { label: 'Ended', tone: 'neutral', help: '' },
@@ -107,7 +108,6 @@ export const categories: { id: Category | 'all'; label: string }[] = [
 
 const switchReasons: Record<string, string> = {
   risk: 'it fell behind',
-  faster: 'another node is much faster',
   stall: 'it stalled',
   error: 'it failed',
 }
@@ -158,6 +158,8 @@ export function describe(e: Event): { text: string; category: Category; tone: To
       const link = a.link === 'cached' ? ' through a cached stream link' : ''
       return { text: `${a.node} ${why}${after}${link}${pause}`, category: 'playback', tone: 'warn' }
     }
+    case 'reconnected':
+      return { text: `Reconnected through ${a.node} with ${Math.round(Number(a.ahead_s))} s buffered`, category: 'playback', tone }
     case 'raced':
       return { text: `Tried ${a.nodes} at once. ${a.won} answered first.`, category: 'playback', tone }
     case 'link dropped':
@@ -174,6 +176,8 @@ export function describe(e: Event): { text: string; category: Category; tone: To
         : { text: `Speed test on ${a.node}: ${n1(a.mbps)}`, category: 'nodes', tone }
     case 'breaker open':
       return { text: `Paused ${a.node} until ${a.until?.slice(0, 5)}`, category: 'nodes', tone: 'bad' }
+    case 'exits found':
+      return { text: `Found the exit IPs of ${a.nodes} nodes: ${a.exit_ips} different`, category: 'nodes', tone }
     case 'pinged':
       return { text: `Checked ${a.nodes} nodes, ${a.ok} responded`, category: 'nodes', tone }
     case 'nodes refreshed':
@@ -182,8 +186,8 @@ export function describe(e: Event): { text: string; category: Category; tone: To
       return { text: `Couldn’t update nodes from ${a.provider}. Using the last list.`, category: 'nodes', tone }
     case 'using cached subscription':
       return { text: `Using the saved node list for ${a.provider}`, category: 'nodes', tone }
-    case 'server refused an explored node; pausing exploration for 1 h':
-      return { text: 'Your server refused a speed test. Speed tests paused for 1 h.', category: 'nodes', tone }
+    case 'server refused an explored node; pausing exploration for 15 min':
+      return { text: 'Your server refused a speed test. Speed tests paused for 15 min.', category: 'nodes', tone }
     case 'primary switched':
       return { text: `Browsing moved from ${a.from || 'none'} to ${a.to}`, category: 'browsing', tone: 'accent' }
     case 'control request failed over':

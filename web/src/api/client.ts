@@ -80,6 +80,6 @@ export const useEvents = () => usePoll<Event[]>('events')
 export const useSettings = () => usePoll<Settings>('settings')
 export const useProfile = () => usePoll<Profile>('profile')
 
-const defaultLimits: Limits = { lowMarkSeconds: 10, readAheadSeconds: 60 }
+const defaultLimits: Limits = { lowMarkSeconds: 10, readAheadSeconds: 60, exitIPs: 0 }
 
 export const useLimits = () => useStatus().data?.limits ?? defaultLimits

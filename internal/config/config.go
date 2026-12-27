@@ -28,7 +28,6 @@ type Config struct {
 
 	Control Control `yaml:"control"`
 	Media   Media   `yaml:"media"`
-	Probes  Probes  `yaml:"probes"`
 	Pins    Pins    `yaml:"pins"`
 	Cache   Cache   `yaml:"cache"`
 	Web     Web     `yaml:"web"`
@@ -112,16 +111,14 @@ type Media struct {
 	// adds more only while that one falls short of its bitrate; 1 never
 	// stripes.
 	Connections int `yaml:"connections"`
+	// ExitIPs is the most exit IPs one playback reads through in any 15 min,
+	// speed tests and failovers included, as long as one of them works: some
+	// servers revoke a stream link read through too many. 0 sets no limit.
+	ExitIPs int `yaml:"exit_ips"`
 	// CacheMB is the disk cache of media bytes under data_dir/media, which
 	// keeps what was played and read ahead for seeks and later playback; 0
 	// keeps media in memory only.
 	CacheMB int64 `yaml:"cache_mb"`
-}
-
-// Probes tune exploration, the only speed test: a session reads a stretch
-// of its file through another node, beside its media node, and drops it.
-type Probes struct {
-	Budget float64 `yaml:"budget"` // share of a session's bitrate spent on tests; 0 turns them off
 }
 
 // Pins name a node (by name or ID) that overrides the controller for a role.
@@ -150,8 +147,7 @@ func Default() *Config {
 		Listen:   ":8096",
 		Upstream: Upstream{Redirect: "follow"},
 		Control:  Control{ReadAhead: 120 * time.Second},
-		Media:    Media{Connections: 2, CacheMB: 2048},
-		Probes:   Probes{Budget: 0.05},
+		Media:    Media{Connections: 2, ExitIPs: 4, CacheMB: 2048},
 		Cache:    Cache{SizeMB: 2048},
 		Web:      Web{Listen: ":9090"},
 		DataDir:  "/data",
@@ -203,8 +199,8 @@ func (c *Config) validate() error {
 	}
 	check(c.Control.ReadAhead > 0, "control.read_ahead: want a positive duration")
 	check(c.Media.Connections >= 1 && c.Media.Connections <= 8, "media.connections: want 1..8, got %d", c.Media.Connections)
+	check(c.Media.ExitIPs >= 0, "media.exit_ips: want 0 or more, got %d", c.Media.ExitIPs)
 	check(c.Media.CacheMB >= 0, "media.cache_mb: want 0 or more")
-	check(c.Probes.Budget >= 0 && c.Probes.Budget < 1, "probes.budget: want [0, 1)")
 	check((c.TLS.Listen == "") == (c.TLS.Cert == "") && (c.TLS.Cert == "") == (c.TLS.Key == ""),
 		"tls: set listen, cert and key together")
 	return errors.Join(errs...)

@@ -10,14 +10,14 @@ through the [mihomo](https://github.com/metacubex/mihomo) node best suited to it
   read-ahead buffer, over two connections when one falls short. What it
   fetched stays in memory and on disk, so a seek back, or a seek forward
   into a stretch already read, plays at once. When the media node stalls
-  or fails, the stream resumes on the best other node at the next byte, and
-  the player never sees the switch.
+  or fails, the stream resumes at the next byte, on a new connection or on
+  another node, and the player never sees the switch.
 
 Nodes rank themselves from real traffic to your Emby server. One controller
-keeps each session on its node while the buffer holds, and moves it when the
-node falls behind the bitrate, or when a speed test finds a node far faster, so each
-playback reads through one exit IP for long stretches, plus a second for the
-few seconds of a speed test.
+leaves each session on its node while that keeps up, moves it only when the
+node fails or falls behind the bitrate, and has one other node tested and
+ready for then. In any 15 minutes a playback reads through at most four exit
+IPs (`media.exit_ips`), and more only when none of them works.
 
 Embolt is not affiliated with Emby LLC, and it is not a tool for evading a
 server's rules on IPs, streams or downloads.
@@ -128,26 +128,52 @@ A session starts on the primary when the primary's rate is 1.2× the
 bitrate, so browsing and playback share one exit IP; else on the fastest
 node. Embolt judges only its own read-ahead and never guesses what the
 player holds: a read-ahead that runs out is not a stall, but a node
-delivering under the bitrate drains the player. Every 2 s, each session:
+delivering under the bitrate drains the player.
 
-1. stays for 20 s after a switch;
-2. moves to the fastest other node when its node has fallen *behind*:
-   while the read-ahead was under 20 s and not filling, upstream delivered
-   3 s of media less than the bitrate calls for, net of what it delivered
-   over, unless that node is no faster than its own: then the server, not
-   the node, is slow. One step's rate swings widely; the shortfall counts
-   only as it adds up over consecutive steps. A step while a connection
-   opens or ramps up counts for nothing, since a start, a seek, a resume or
-   a switch costs any node its setup. A full or long read-ahead, a switch,
-   or a spell with no player clears it;
-3. once on its node for 5 min, moves for speed alone to a node measured in
-   the last 30 min at 1.5× its own node's rate;
-4. else stays.
+**A session that holds stays on its node**, however fast another is: a move
+gains it nothing, and costs an exit IP. A node is *behind* once it
+delivered 3 s of media less than the bitrate calls for, net of what it
+delivered over. One step's rate swings widely; the shortfall counts only as
+it adds up over consecutive 2 s steps. A step while a connection opens or
+ramps up counts for nothing, since a start, a seek, a resume or a switch
+costs any node its setup. A full read-ahead or one of 60 s, a switch, or a
+spell with no player clears it. How much is left decides what follows:
 
-No answer within 8 s, no byte for 4 s, or a connection error fails over at
-once to the fastest other node; opening or resuming a stream tries at most
+| Read-ahead | The node is behind | Its connection fails |
+| --- | --- | --- |
+| 20 s or more | stay | reconnect through it once, then the best other node |
+| under 20 s | move to the best other node that carried 1.2× the bitrate within 15 min, or else is faster than its own; with none, the server, not the node, is slow | reconnect through it and through the best other at once, and keep whichever delivers first |
+
+A connection fails when it breaks, brings no answer within 8 s, or no byte
+for 4 s. A dead connection says little of its node, hence the reconnect; one
+that carried nothing says enough, and gets none. After
+a switch a session stays for 20 s. Opening or resuming a stream tries at most
 three distinct nodes. A successful resume preserves the byte offset and
 validates the file before appending data.
+
+**It keeps a standby**: one other node measured at 1.2× the bitrate within
+15 min, so that a move or a failover lands on a node that works. While a
+session knows none, it tests the nodes it may move to, best first and one at
+a time, until one is; each at most once in 15 min.
+
+**One window.** Some servers count the IPs one stream link is read through,
+and revoke a link read through too many in a short time. So in any 15 min a
+playback reads through at most `media.exit_ips` of them (default 4; 0 sets no
+limit), whatever for: playing, a test, a failover. An IP counts from its first
+request until 15 min after its last; then its place is free again. With every
+place taken, the nodes behind those IPs are all there is to test and move to,
+as long as one of them works; with none left that does, the limit would only
+have the player wait, and the playback may use one more. The same 15 min hold
+for all that is remembered of a node. Of nodes in equal health, one measured
+at 1.2× the bitrate comes first, and one that the session left, that carried
+nothing or that measured too slow comes last; one that failed the session
+three times gets no reconnect; a test is not repeated; and playing the same
+item again on the same device goes on with the same IPs.
+
+Two nodes often share an exit IP, so Embolt asks
+`https://1.1.1.1/cdn-cgi/trace` through each working node for its IP, at start
+and every 6 h; a node not looked up yet counts as an IP of its own. Without a
+limit it never asks. Browsing rides the primary and is not counted.
 
 A final HTTP 403, judged after an expired cached link is resolved again,
 may refuse the node's exit IP or the request itself: an expired stream
@@ -162,8 +188,10 @@ refuses the request: no node is blamed, a stream's ticket is renewed as
 below, and failing that the player gets the 403, a resumed
 stream's held bytes stop answering its players so their next request gets
 the 403 too, and for 2 minutes the same request tries one node only. A
+stream request refused on a node that was allowed it before asks no other
+node: the server revoked its ticket, which is renewed at once. A
 ping refused counts only when another node's ping in the round was
-answered; an explored stretch refused pauses exploration for an hour and
+answered; an explored stretch refused pauses exploration for 15 min and
 blames no node. Successes during a cooldown cannot reset it; after expiry
 a success resets the backoff and a fault reopens it. Other HTTP errors
 neither fail over nor mark a node healthy: 401, 404, 410, 416 and 429
@@ -174,10 +202,11 @@ Some servers sign each stream URL with a ticket (`StreamTicket`) and may
 revoke it while the file plays. Embolt keeps the PlaybackInfo request that
 earned each ticket, with the player's credentials, in memory only, for at
 most 64 media sources and a day after their last use. A ticket refused is
-renewed by sending that request again; the stream goes on at the next byte
-while the player reads the buffer, and the old URL works for the player
-from then on. A ticket the server refuses to renew is tried again after 10 s,
-doubling up to 5 min, while the file is still read. `stream ticket renewed`
+renewed by sending that request again, through the session's media node; the
+stream goes on there at the next byte while the player reads the buffer, and
+the old URL works for the player from then on. A ticket the server refuses to
+renew is tried again after 30 s, doubling up to 5 min, while the file is still
+read. `stream ticket renewed`
 and `stream ticket not renewed` log each renewal, and `media request
 forbidden` what the server answered. After a restart of Embolt a stream
 already playing cannot be renewed: the player must start it again.
@@ -193,25 +222,21 @@ replayed. Only when every attempt fails does the player see 502.
 Every choice of node, control and media alike, weighs current health before
 speed: nodes whose latest request or probe succeeded come first, then nodes
 not yet tried since start, then nodes whose latest attempt failed, stalled or
-was denied. Speed (burst time for the primary, rate for media) only orders
-nodes within a tier, so stale estimates never send a play start, failover or
+was denied. What the last 15 min say of a node, for media, and speed (burst
+time for the primary, rate for media) only order nodes within a tier, so stale estimates never send a play start, failover or
 move to a node that just failed while another is known to answer. A healthier
 node takes the primary at the next ping round even during playback, and a
 failed-over control request asks for an early ping round (at most one a
 minute) so health stays current. Exploration still tests nodes in any tier.
 
 Rates are learned from playback alone. Every stream samples its media node,
-and a session tests other nodes beside it: while its media node keeps
-reading, another node reads the stretch just past the read-ahead, up to
-32 MB for up to 8 s. Its bytes join the read-ahead when the file's version
-and size match, and the media node's connections leave that stretch to it. A node that fails the test
-costs the session nothing. Every node takes its turn: never tested or
-measured first, then the one whose last test or sample came longest ago; a
-node tested or measured in the last 30 min waits, whether its test
-succeeded or not. One test runs at a time, within a budget: after a test, a
-session waits until it has played 1/`probes.budget` (20×) the test's bytes,
-and at least 30 s. A test costs a second connection, through a second exit
-IP.
+and a session without a standby tests others beside it: while its media
+node keeps reading, another node reads the stretch just past the read-ahead,
+up to 32 MB for up to 8 s. Its bytes join the read-ahead when the file's
+version and size match, and the media node's connections leave that stretch
+to it. A node that fails the test costs the session nothing. One test runs at
+a time. A node nobody played through or tested keeps its last rate, however
+old.
 
 ## Read-ahead, seeks and striping
 
@@ -263,10 +288,8 @@ than 1.2x what one connection did, the file goes back to one connection
 on that node for 10 min. A connection kept warm with a 1-byte request
 every minute spares the next stripe its connection setup.
 
-**Failover in a hurry.** A stall or error with under 10 s of read-ahead
-opens the rest of the stretch on the two best other nodes at once and keeps
-whichever answers first; otherwise it opens on the best one. A connection
-whose session another connection has already moved follows it there.
+**Following a move.** A connection that fails after another connection moved
+the session to a new node follows it there.
 
 **Redirect links.** When Emby answers a stream with a redirect (a CDN or
 direct link), the node that resolved the link caches it for 10 min. A link
@@ -295,9 +318,10 @@ shows the strategy at work:
 | --- | --- | --- |
 | `media request forbidden` | a static media request returns a final 403 | session, node, status and start/resume/passthrough phase |
 | `playback started` | a session starts | its node, why, and the fastest nodes as `node Mbps` |
-| `session` | every 30 s while it stays | read-ahead, deficit, whether it filled, what upstream delivered, its node's rate, connections, verdict |
-| `move` | a step decides to switch | `reason` risk or faster, why, read-ahead, deficit, what upstream delivered, the fastest others |
-| `switched` | a feed reconnects on another node | `reason` risk, faster, stall or error, read-ahead, both nodes' rates |
+| `session` | every 30 s while it stays | read-ahead, deficit, whether it filled, what upstream delivered, its node's rate, connections, exit IPs in the last 15 min, verdict |
+| `move` | a step decides to switch | why, read-ahead, deficit, what upstream delivered, the fastest others |
+| `switched` | a feed reconnects on another node | `reason` risk, stall or error, read-ahead, both nodes' rates, exit IPs in the last 15 min |
+| `reconnected` | a feed resumes on the same node after a stall or error | node, `reason`, read-ahead |
 | `media attempt failed` | an upstream media attempt fails | node, `phase` answer (no answer in 8 s) or transfer (no byte for 4 s, or an error), `link` direct, cached or resolved, MB read, age, and time since a pause |
 | `raced` | a failover opens two nodes at once | both nodes and the one that answered first |
 | `link dropped` | a node's cached redirect link is refused, stalls or fails | node, the link's host, why |
@@ -307,6 +331,7 @@ shows the strategy at work:
 | `explore` / `explored` | a speed test starts / ends | the node, why it was tested, what it delivered, its rate after, its `link` |
 | `primary switched` | the primary changes | burst times of both |
 | `control request failed over` | a control request is sent again on another node | path, both nodes, the error |
+| `exits found` | nodes' exit IPs were looked up | nodes known, their distinct IPs, nodes unknown |
 | `pinged` | each ping round | nodes, how many answered |
 | `breaker open` | a node faults 3 times, or returns a final 403 another node is allowed past | until when |
 | `request refused by the server` | a request is refused on two nodes, or again on one within 2 min | session, phase (start, resume, passthrough, control, hls), the nodes |
@@ -330,6 +355,12 @@ cd web && bun run dev   # pane with hot reload on :3000, API proxied to :9090
 task gen         # regenerate web/src/api/types.gen.ts after changing internal/view
 task build       # bin/embolt with the pane embedded
 ```
+
+`eval/run.py old=main new=.` tells whether a change makes playback stall
+more: it plays the same simulated films, over the same simulated networks,
+through both versions, on a clock that runs an hour in seconds, and compares
+the time each film stood still and the exit IPs it was read through. Its networks follow two servers' logs of one
+week, so it ranks versions; it does not predict what a viewer sees.
 
 `embolt bench -item <id>` measures one file's delivery through the
 configured nodes at 1, 2 and 4 connections, with the config `serve` uses;

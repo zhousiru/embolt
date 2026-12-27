@@ -86,6 +86,7 @@ func (c *Controller) sessionView(p *Playback) view.Session {
 		Connections:  p.conns,
 		Failovers:    p.failovers,
 		Tests:        p.tests,
+		ExitIPs:      len(c.used(p)),
 		LowSeconds:   p.low.Seconds(),
 		Started:      p.started,
 	}
@@ -126,10 +127,11 @@ func (c *Controller) PrimaryRef() *view.NodeRef {
 
 // Limits are the control settings the pane draws against.
 func (c *Controller) Limits() view.Limits {
-	k := c.cfg.Load().Control
+	cfg := c.cfg.Load()
 	return view.Limits{
 		LowMarkSeconds:   LowMark.Seconds(),
-		ReadAheadSeconds: k.ReadAhead.Seconds(),
+		ReadAheadSeconds: cfg.Control.ReadAhead.Seconds(),
+		ExitIPs:          cfg.Media.ExitIPs,
 	}
 }
 

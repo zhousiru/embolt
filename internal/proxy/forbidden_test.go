@@ -160,7 +160,7 @@ func TestResumeHTTPErrorPolicy(t *testing.T) {
 			defer play.Release()
 			req, _ := http.NewRequest(http.MethodGet, upstream.URL+"/Videos/42/stream", nil)
 			w := testWorker(s, "tv/1", play, req, 100, 1024, 1024, `"original"`)
-			resp, err := w.reopen(switchTo{play.Node(), "risk"})
+			resp, err := w.reopen(switchTo{play.Node()})
 			if resp != nil {
 				resp.Body.Close()
 				t.Fatal("unexpected successful resume")
