@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"github.com/zhousiru/embolt/internal/measure"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -100,6 +102,7 @@ func TestMediaHTTPErrorPolicy(t *testing.T) {
 					http.Error(w, "denied", code)
 				}))
 				defer upstream.Close()
+				logs := captureLogs(t)
 				s, pool := newTestServerNodes(t, upstream.URL, fourDirectNodes)
 				req := httptest.NewRequest(http.MethodGet, "/Videos/42/stream?Static=true&PlaySessionId=denied", nil)
 				req.Header.Set("Range", "bytes=0-")
@@ -110,6 +113,14 @@ func TestMediaHTTPErrorPolicy(t *testing.T) {
 				s.ServeHTTP(w, req)
 				if w.Code != code {
 					t.Fatalf("status=%d want=%d", w.Code, code)
+				}
+				if body := w.Body.String(); body != "denied\n" {
+					t.Fatalf("body=%q, want upstream's whole", body)
+				}
+				logged := regexp.MustCompile(fmt.Sprintf(`msg="media request not served" session=192\.0\.2\.1/42 node=\w+ status=%d .*reason=denied`, code)).
+					MatchString(logs.String())
+				if logged != (code != 403) { // a 403 has its own log
+					t.Fatalf("logged=%v for %d:\n%s", logged, code, logs)
 				}
 				want := 1
 				if code == 403 {
@@ -313,4 +324,30 @@ func TestExpiredCachedLinkDoesNotTripBreaker(t *testing.T) {
 	if resp.StatusCode != 206 || s.stats.Open(n, time.Now()) {
 		t.Fatal("expired link was treated as final denial")
 	}
+}
+
+// logBuffer is what the server logged, as text.
+type logBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *logBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *logBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// captureLogs collects the default logger's output until the test ends.
+func captureLogs(t *testing.T) *logBuffer {
+	l, was := &logBuffer{}, slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(l, nil)))
+	t.Cleanup(func() { slog.SetDefault(was) })
+	return l
 }

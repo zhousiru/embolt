@@ -685,6 +685,7 @@ func (f *file) supervise(ctx context.Context) {
 		obs.Conns = f.want
 		f.limited = false
 		var t *test
+		testable := f.testable()
 		warm := main != nil && f.want == 1 && step%warmEvery == 0 && f.req != nil
 		req := f.req
 		ra.mu.Unlock()
@@ -699,6 +700,9 @@ func (f *file) supervise(ctx context.Context) {
 				w.redirect(switchTo{n})
 			}
 			continue
+		}
+		if !testable {
+			continue // picking a node would spend its one test within window on nothing
 		}
 		if n := play.Explore(); n != nil {
 			ra.mu.Lock()
@@ -883,6 +887,9 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request, target *url
 			ra.mu.Lock()
 			h.detach(rd)
 			ra.mu.Unlock()
+			if a, ok := resp.Body.(*attempt); ok {
+				s.unserved(key, a.node, resp, "start")
+			}
 			relay(w, resp) // 401, 404, 416, a passed-on redirect: the player decides
 			return
 		case retry:
@@ -1176,6 +1183,7 @@ func (s *Server) passThrough(w http.ResponseWriter, req *http.Request, key strin
 				s.allowed(&d, n)
 				s.refused.forget(rk)
 			}
+			s.unserved(play.Key(), n, resp, "passthrough")
 			relay(w, resp)
 			return
 		}

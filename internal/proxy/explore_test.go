@@ -438,3 +438,37 @@ func TestWorkerFailsBeforeAnyNode(t *testing.T) {
 		t.Error("the file was not marked broken after its only worker failed")
 	}
 }
+
+// TestNoExploreBeforeAnAnswer: until upstream answers for the file there is
+// nothing to test on, so no node spends its turn; once it does, one is tested.
+func TestNoExploreBeforeAnAnswer(t *testing.T) {
+	file := randomFile(64 << 20)
+	answer := make(chan struct{})
+	release := sync.OnceFunc(func() { close(answer) })
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-answer
+		w.Header().Set("ETag", `"v1"`)
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(file))
+	}))
+	defer upstream.Close()
+	defer release()
+	logs := captureLogs(t)
+	s, _ := newTestServer(t, upstream.URL, "control: {read_ahead: 1s}")
+	px := httptest.NewServer(s)
+	defer px.Close()
+
+	time.AfterFunc(stepEvery*3/2, func() { // past the first step
+		if strings.Contains(logs.String(), "msg=explore ") {
+			t.Error("a node was picked for a test before upstream answered")
+		}
+		release()
+	})
+	resp := openMedia(t, px.URL, "bytes=0-", "tv")
+	defer resp.Body.Close()
+	for deadline := time.Now().Add(3 * stepEvery); !strings.Contains(logs.String(), "msg=explored "); {
+		if time.Now().After(deadline) {
+			t.Fatalf("no test ran once upstream answered:\n%s", logs)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

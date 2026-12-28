@@ -39,12 +39,16 @@ type test struct {
 	total     int64
 }
 
+// testable reports whether a test can run: the file has had an answer, which
+// says how long it is and how to ask for it. It requires ra.mu.
+func (f *file) testable() bool { return f.c.known() && f.req != nil }
+
 // test plans a test of the stretch past main's window, or of the file's
 // last bytes when the window reaches its end; nil if the file has no answer
 // yet. It requires ra.mu.
 func (f *file) test(main *head) *test {
 	c := f.c
-	if !c.known() || f.req == nil {
+	if !f.testable() {
 		return nil
 	}
 	from := max(0, min(main.reach+f.window, c.total-control.ProbeBytes))

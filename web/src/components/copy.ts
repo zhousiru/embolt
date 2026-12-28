@@ -149,6 +149,12 @@ export function describe(e: Event): { text: string; category: Category; tone: To
       }
     case 'media request forbidden':
       return { text: `Your server denied ${a.node} access to the video`, category: 'playback', tone: 'bad' }
+    case 'media request not served':
+      return {
+        text: `Your server answered ${a.status} for the video on ${a.node}, and the player was told so${a.retry_after ? `. Retry after ${a.retry_after}` : ''}`,
+        category: 'playback',
+        tone: 'bad',
+      }
     case 'stream ended early; the player will re-request':
       return { text: `No node could continue the stream${a.node ? ` after ${a.node}` : ''}. The player will reconnect.`, category: 'playback', tone }
     case 'media attempt failed': {

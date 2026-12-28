@@ -324,6 +324,23 @@ func (s *Server) forbidden(session string, n *nodes.Node, resp *http.Response, p
 		"host", host, "reason", reason(resp))
 }
 
+// unserved logs an upstream error passed on to the player, which only shows
+// it as a playback error. A 403 is logged by forbidden, for each node.
+func (s *Server) unserved(session string, n *nodes.Node, resp *http.Response, phase string) {
+	if resp.StatusCode < 400 || resp.StatusCode == http.StatusForbidden {
+		return
+	}
+	host := ""
+	if resp.Request != nil {
+		host = resp.Request.URL.Host
+	}
+	attrs := []any{"session", session, "node", n.Name, "status", resp.StatusCode, "phase", phase, "host", host}
+	if after := resp.Header.Get("Retry-After"); after != "" {
+		attrs = append(attrs, "retry_after", after)
+	}
+	slog.Warn("media request not served", append(attrs, "reason", reason(resp))...)
+}
+
 // open sends one upstream attempt on n under its own cancellable context.
 // An attempt that does not answer within answerAfter is a stall, as one that
 // stops delivering is, so a node that cannot connect costs seconds, not the

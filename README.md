@@ -317,6 +317,7 @@ shows the strategy at work:
 | Message | When | Says |
 | --- | --- | --- |
 | `media request forbidden` | a static media request returns a final 403 | session, node, status and start/resume/passthrough phase |
+| `media request not served` | a static media request gets another error, such as 401, 404 or 429, passed on to the player | session, node, status, start/passthrough phase, the host that answered, its `Retry-After` and reason |
 | `playback started` | a session starts | its node, why, and the fastest nodes as `node Mbps` |
 | `session` | every 30 s while it stays | read-ahead, deficit, whether it filled, what upstream delivered, its node's rate, connections, exit IPs in the last 15 min, verdict |
 | `move` | a step decides to switch | why, read-ahead, deficit, what upstream delivered, the fastest others |
